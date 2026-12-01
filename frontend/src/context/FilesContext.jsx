@@ -266,7 +266,7 @@ export function FilesProvider({ children }) {
       return updated;
     });
 
-    if (job.status === 'paused' || job.status === 'uploading' || job.status === 'error') {
+    if (job.status === 'paused' || job.status === 'uploading') {
       setFiles(prev =>
         prev.map(f =>
           f.tempUploadId === job.uploadId
@@ -274,6 +274,12 @@ export function FilesProvider({ children }) {
             : f
         )
       );
+    } else if (job.status === 'error') {
+      // Remove broken optimistic placeholder so user doesn't click/download a non-existent temp ID
+      setFiles(prev => prev.filter(f => f.tempUploadId !== job.uploadId && f.id !== `temp-upload-${job.uploadId}`));
+      for (const [key, items] of viewCache.current.entries()) {
+        viewCache.current.set(key, items.filter(f => f.tempUploadId !== job.uploadId && f.id !== `temp-upload-${job.uploadId}`));
+      }
     }
 
     if (job.status === 'completed') {
@@ -809,6 +815,9 @@ export function FilesProvider({ children }) {
   }, []);
 
   const downloadFile = useCallback(async (id, name, isFolder = false) => {
+    if (!id || String(id).startsWith('temp-upload-') || String(id).startsWith('temp-folder-')) {
+      throw new Error('Upload is still in progress. Please wait until it finishes.');
+    }
     try {
       const url = isFolder ? `/folders/${id}/download` : `/files/download/${id}`;
       const res = await api.get(url, { responseType: 'blob' });

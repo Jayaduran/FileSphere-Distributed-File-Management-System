@@ -3531,14 +3531,16 @@ export default function Dashboard() {
                     <div className="action-cell">
                       {f.status !== 'trash' ? (
                         <>
-                          {f.type !== 'folder' && (
+                          {f.type !== 'folder' && !f.isOptimistic && (
                             <button className="icon-btn" aria-label="Preview" onClick={(e) => { e.stopPropagation(); setPreviewFile(f); }} title="Preview">
                               <Icon name="eye" size={16} />
                             </button>
                           )}
-                          <button className="icon-btn" aria-label="Download" onClick={(e) => { e.stopPropagation(); handleDownload(f.id, f.name, f.type === 'folder'); }} title="Download">
-                            <Icon name="download" size={16} />
-                          </button>
+                          {!f.isOptimistic && (
+                            <button className="icon-btn" aria-label="Download" onClick={(e) => { e.stopPropagation(); handleDownload(f.id, f.name, f.type === 'folder'); }} title="Download">
+                              <Icon name="download" size={16} />
+                            </button>
+                          )}
                           <button
                             className={`icon-btn star-btn ${f.starred ? 'active' : ''}`}
                             aria-label="Star"
@@ -3808,14 +3810,16 @@ export default function Dashboard() {
                 <div className="action-row" style={{ display: 'flex', justifyContent: 'center', gap: '8px', borderTop: '1px solid #eee', paddingTop: '12px' }}>
                   {f.status !== 'trash' ? (
                     <>
-                      {f.type !== 'folder' && (
+                      {f.type !== 'folder' && !f.isOptimistic && (
                         <button className="icon-btn btn-sm" aria-label="Preview" onClick={(e) => { e.stopPropagation(); setPreviewFile(f); }} title="Preview" style={{ background: 'transparent', border: 'none' }}>
                           <Icon name="eye" size={16} />
                         </button>
                       )}
-                      <button className="icon-btn btn-sm" aria-label="Download" onClick={(e) => { e.stopPropagation(); handleDownload(f.id, f.name, f.type === 'folder'); }} title="Download" style={{ background: 'transparent', border: 'none' }}>
-                        <Icon name="download" size={16} />
-                      </button>
+                      {!f.isOptimistic && (
+                        <button className="icon-btn btn-sm" aria-label="Download" onClick={(e) => { e.stopPropagation(); handleDownload(f.id, f.name, f.type === 'folder'); }} title="Download" style={{ background: 'transparent', border: 'none' }}>
+                          <Icon name="download" size={16} />
+                        </button>
+                      )}
                       <button className="icon-btn btn-sm" aria-label="Trash" onClick={(e) => { e.stopPropagation(); moveToTrash(f.id); }} title="Move to trash" style={{ background: 'transparent', border: 'none' }}>
                         <Icon name="trash" size={16} />
                       </button>

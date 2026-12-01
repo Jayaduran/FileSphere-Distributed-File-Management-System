@@ -446,7 +446,7 @@ export const publicDownload = async (req: Request, res: Response): Promise<void>
             burnedReason: 'EXPIRED',
             publicLinkToken: null,
             isPublic: false,
-            ...(file.burnFileOnExpiry ? { isTrashed: true, trashedAt: new Date() } : {}),
+            ...(file.burnFileOnExpiry ? { isTrashed: true } : {}),
           },
         }).catch(console.error);
       }
@@ -503,7 +503,7 @@ export const publicDownload = async (req: Request, res: Response): Promise<void>
             burnedReason: 'MAX_DOWNLOADS_REACHED',
             publicLinkToken: null,
             isPublic: false,
-            ...(refreshed.burnFileOnExpiry ? { isTrashed: true, trashedAt: new Date() } : {}),
+            ...(refreshed.burnFileOnExpiry ? { isTrashed: true } : {}),
           },
         }).catch(console.error);
       }
@@ -798,7 +798,7 @@ export const getPublicItemInfo = async (req: Request, res: Response): Promise<vo
               burnedReason: 'EXPIRED',
               publicLinkToken: null,
               isPublic: false,
-              ...(file.burnFileOnExpiry ? { isTrashed: true, trashedAt: new Date() } : {}),
+              ...(file.burnFileOnExpiry ? { isTrashed: true } : {}),
             },
           }).catch(console.error);
         }
@@ -953,7 +953,7 @@ export const getPublicItemInfo = async (req: Request, res: Response): Promise<vo
               burnedReason: 'EXPIRED',
               publicLinkToken: null,
               isPublic: false,
-              ...(folder.burnFileOnExpiry ? { isTrashed: true, trashedAt: new Date() } : {}),
+              ...(folder.burnFileOnExpiry ? { isTrashed: true } : {}),
             },
           }).catch(console.error);
         }
@@ -1182,7 +1182,7 @@ export const publicTokenDownload = async (req: Request, res: Response): Promise<
               burnedReason: 'EXPIRED',
               publicLinkToken: null,
               isPublic: false,
-              ...(file.burnFileOnExpiry ? { isTrashed: true, trashedAt: new Date() } : {}),
+              ...(file.burnFileOnExpiry ? { isTrashed: true } : {}),
             },
           }).catch(console.error);
         }
@@ -1266,7 +1266,7 @@ export const publicTokenDownload = async (req: Request, res: Response): Promise<
               burnedReason: 'MAX_DOWNLOADS_REACHED',
               publicLinkToken: null,
               isPublic: false,
-              ...(refreshed.burnFileOnExpiry ? { isTrashed: true, trashedAt: new Date() } : {}),
+              ...(refreshed.burnFileOnExpiry ? { isTrashed: true } : {}),
             },
           }).catch(console.error);
         }
@@ -1334,7 +1334,7 @@ export const publicTokenDownload = async (req: Request, res: Response): Promise<
               burnedReason: 'EXPIRED',
               publicLinkToken: null,
               isPublic: false,
-              ...(folder.burnFileOnExpiry ? { isTrashed: true, trashedAt: new Date() } : {}),
+              ...(folder.burnFileOnExpiry ? { isTrashed: true } : {}),
             },
           }).catch(console.error);
         }
@@ -1400,7 +1400,7 @@ export const publicTokenDownload = async (req: Request, res: Response): Promise<
               burnedReason: 'MAX_DOWNLOADS_REACHED',
               publicLinkToken: null,
               isPublic: false,
-              ...(refreshed.burnFileOnExpiry ? { isTrashed: true, trashedAt: new Date() } : {}),
+              ...(refreshed.burnFileOnExpiry ? { isTrashed: true } : {}),
             },
           }).catch(console.error);
         }
