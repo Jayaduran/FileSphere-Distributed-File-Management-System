@@ -1,9 +1,10 @@
-import { createContext, useContext, useState, useCallback, useEffect, useRef } from 'react';
+import { createContext, useState, useCallback, useEffect, useRef } from 'react';
 import api from '../services/api';
 import { ChunkUploader } from '../utils/chunkUploader';
+import { useAuth } from './useAuth';
 
 const FilesContext = createContext(null);
-const MAX_CONCURRENT_UPLOADS = 4;
+const MAX_CONCURRENT_UPLOADS = 6;
 
 export const formatDateTime = (dateVal) => {
   if (!dateVal) return '';
@@ -20,6 +21,7 @@ export const formatDateTime = (dateVal) => {
 };
 
 export function FilesProvider({ children }) {
+  const { user } = useAuth();
   const [files, setFiles] = useState([]);
   const [storage, setStorage] = useState({ usedBytes: 0, limitBytes: 10 * 1024 * 1024 * 1024 });
   const [loading, setLoading] = useState(false);
@@ -172,29 +174,53 @@ export function FilesProvider({ children }) {
   }, []);
 
   const fetchStorageStats = useCallback(async () => {
+    if (!localStorage.getItem('token')) return;
     try {
-      const res = await api.get('/storage-stats');
+      let promise = inFlightRequests.current.get('/storage-stats');
+      if (!promise) {
+        promise = api.get('/storage-stats');
+        inFlightRequests.current.set('/storage-stats', promise);
+      }
+      let res;
+      try {
+        res = await promise;
+      } finally {
+        inFlightRequests.current.delete('/storage-stats');
+      }
       setStorage(res.data);
     } catch (err) {
       console.error(err);
     }
   }, []);
 
+  const uploadJobs = useRef(new Map());
+
   const triggerBackgroundSync = useCallback(() => {
     if (syncTimeout.current) clearTimeout(syncTimeout.current);
     syncTimeout.current = setTimeout(() => {
+      // Avoid redundant full-folder re-fetches while other files in a batch are still uploading
+      const hasActive = Array.from(uploadJobs.current.values()).some(
+        (j) => j.status === 'uploading' || j.status === 'pending'
+      );
       fetchStorageStats();
-      const { type, folderId } = currentView.current;
-      fetchFiles({ type, folderId }, true);
-    }, 400);
+      if (!hasActive) {
+        const { type, folderId } = currentView.current;
+        fetchFiles({ type, folderId }, true);
+      }
+    }, 600);
   }, [fetchStorageStats, fetchFiles]);
 
-  // Initial load: load storage stats
+  // Initial load / clear cache on auth state change
   useEffect(() => {
-    fetchStorageStats();
-  }, [fetchStorageStats]);
-
-  const uploadJobs = useRef(new Map());
+    if (user) {
+      fetchStorageStats();
+    } else {
+      setFiles([]);
+      setStorage({ usedBytes: 0, limitBytes: 10 * 1024 * 1024 * 1024 });
+      viewCache.current.clear();
+      permanentlyDeletedIds.current.clear();
+    }
+  }, [user, fetchStorageStats]);
 
   const onJobProgress = useCallback((job) => {
     setUploadingFiles(prev => prev.map(u => u.id === job.uploadId ? { ...u, progress: job.progress } : u));
@@ -228,6 +254,9 @@ export function FilesProvider({ children }) {
       // Instant UI Reflection: Immediately inject or swap file into view without waiting for network re-fetch
       if (job.uploadedFile) {
         const dbFile = job.uploadedFile;
+        if (dbFile.size) {
+          setStorage(prev => ({ ...prev, usedBytes: (prev.usedBytes || 0) + dbFile.size }));
+        }
         const newFileItem = {
           id: dbFile.id,
           name: dbFile.name,

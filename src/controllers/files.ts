@@ -97,8 +97,8 @@ export const uploadFile = async (req: Request, res: Response): Promise<void> => 
 
     const parsedFolderId = folderId && folderId !== 'root' ? folderId : null;
 
-    // Fast O(1) duplicate name resolution
-    const finalName = await resolveUniqueFileName(file.originalname, parsedFolderId, userId);
+    // Overlap DB duplicate-name check with synchronous CPU signature/hash inspection
+    const namePromise = resolveUniqueFileName(file.originalname, parsedFolderId, userId);
 
     const signature = inspectFileSignature(file.buffer, file.mimetype, file.originalname);
     const verifiedMime = signature.isVerified ? signature.detectedMime : file.mimetype;
@@ -109,20 +109,23 @@ export const uploadFile = async (req: Request, res: Response): Promise<void> => 
     let isExifStripped = false;
     let hasLocationData = false;
 
-    const privacyReport = inspectImagePrivacy(fileBuffer, verifiedMime);
-    hasLocationData = privacyReport.hasGps;
+    if (verifiedMime.startsWith('image/') || sanitizeRequested) {
+      const privacyReport = inspectImagePrivacy(fileBuffer, verifiedMime);
+      hasLocationData = privacyReport.hasGps;
 
-    if (sanitizeRequested && privacyReport.isSupportedFormat) {
-      const stripped = stripImageMetadata(fileBuffer, verifiedMime);
-      if (stripped.wasModified) {
-        fileBuffer = stripped.cleanBuffer;
-        fileSize = fileBuffer.length;
-        isExifStripped = true;
-        hasLocationData = false;
+      if (sanitizeRequested && privacyReport.isSupportedFormat) {
+        const stripped = stripImageMetadata(fileBuffer, verifiedMime);
+        if (stripped.wasModified) {
+          fileBuffer = stripped.cleanBuffer;
+          fileSize = fileBuffer.length;
+          isExifStripped = true;
+          hasLocationData = false;
+        }
       }
     }
 
     const contentHash = computeBufferHash(fileBuffer);
+    const finalName = await namePromise;
 
     const isTemporary = req.body.isTemporary === 'true' || req.body.isTemporary === true;
     const ttlDuration = req.body.ttlDuration || null;
@@ -1566,23 +1569,40 @@ export const updatePublicFileContent = async (req: Request, res: Response): Prom
   }
 };
 
+const TEMP_UPLOAD_DIR = path.join(__dirname, '../../uploads/temp');
+let tempDirReady: Promise<void> | null = null;
+const ensureTempUploadDir = () => {
+  if (!tempDirReady) {
+    tempDirReady = fs.promises.mkdir(TEMP_UPLOAD_DIR, { recursive: true }).then(() => {});
+  }
+  return tempDirReady;
+};
+
 export const uploadChunk = async (req: Request, res: Response): Promise<void> => {
   try {
     const chunk = req.file;
-    const { uploadId } = req.body;
+    const { uploadId, chunkIndex } = req.body;
 
     if (!chunk || !uploadId) {
       res.status(400).json({ message: 'Missing chunk or uploadId' });
       return;
     }
 
-    const tempDir = path.join(__dirname, '../../uploads/temp');
-    if (!fs.existsSync(tempDir)) {
-      await fs.promises.mkdir(tempDir, { recursive: true });
-    }
+    const safeUploadId = path.basename(String(uploadId));
+    await ensureTempUploadDir();
 
-    const tempFilePath = path.join(tempDir, uploadId);
-    await fs.promises.appendFile(tempFilePath, chunk.buffer);
+    if (chunkIndex !== undefined && chunkIndex !== null && chunkIndex !== '') {
+      const idx = Number(chunkIndex);
+      if (!Number.isInteger(idx) || idx < 0) {
+        res.status(400).json({ message: 'Invalid chunkIndex' });
+        return;
+      }
+      const partPath = path.join(TEMP_UPLOAD_DIR, `${safeUploadId}.part.${idx}`);
+      await fs.promises.writeFile(partPath, chunk.buffer);
+    } else {
+      const tempFilePath = path.join(TEMP_UPLOAD_DIR, safeUploadId);
+      await fs.promises.appendFile(tempFilePath, chunk.buffer);
+    }
 
     res.json({ message: 'Chunk uploaded' });
   } catch (error) {
@@ -1593,7 +1613,7 @@ export const uploadChunk = async (req: Request, res: Response): Promise<void> =>
 
 export const uploadFinish = async (req: Request, res: Response): Promise<void> => {
   try {
-    const { uploadId, originalName, mimeType, size, folderId } = req.body;
+    const { uploadId, originalName, mimeType, size, folderId, totalChunks } = req.body;
     const userId = (req as any).user.id;
 
     if (!uploadId || !originalName || !size) {
@@ -1601,24 +1621,50 @@ export const uploadFinish = async (req: Request, res: Response): Promise<void> =
       return;
     }
 
-    const tempFilePath = path.join(__dirname, '../../uploads/temp', uploadId);
-    if (!fs.existsSync(tempFilePath)) {
-      res.status(404).json({ message: 'Temp file not found' });
-      return;
-    }
-
-    const fileBuffer = await fs.promises.readFile(tempFilePath);
+    const safeUploadId = path.basename(String(uploadId));
     const parsedFolderId = folderId && folderId !== 'root' ? folderId : null;
 
-    // Fast O(1) duplicate naming resolution
-    const finalName = await resolveUniqueFileName(originalName, parsedFolderId, userId);
+    // Start DB duplicate-name check in parallel with reading/assembling chunks from disk
+    const namePromise = resolveUniqueFileName(originalName, parsedFolderId, userId);
+
+    const legacyTempPath = path.join(TEMP_UPLOAD_DIR, safeUploadId);
+    let fileBuffer: Buffer;
+    const filesToCleanup: string[] = [];
+
+    const expectedChunks = Number(totalChunks);
+    if (Number.isInteger(expectedChunks) && expectedChunks > 0) {
+      const partPaths = Array.from({ length: expectedChunks }, (_, i) =>
+        path.join(TEMP_UPLOAD_DIR, `${safeUploadId}.part.${i}`)
+      );
+      try {
+        const partBuffers = await Promise.all(partPaths.map((p) => fs.promises.readFile(p)));
+        fileBuffer = Buffer.concat(partBuffers);
+        filesToCleanup.push(...partPaths);
+      } catch {
+        // Fall back to legacy single appended file if parts weren't used
+        if (!fs.existsSync(legacyTempPath)) {
+          res.status(404).json({ message: 'Temp file not found' });
+          return;
+        }
+        fileBuffer = await fs.promises.readFile(legacyTempPath);
+        filesToCleanup.push(legacyTempPath);
+      }
+    } else {
+      if (!fs.existsSync(legacyTempPath)) {
+        res.status(404).json({ message: 'Temp file not found' });
+        return;
+      }
+      fileBuffer = await fs.promises.readFile(legacyTempPath);
+      filesToCleanup.push(legacyTempPath);
+    }
 
     const contentHash = computeBufferHash(fileBuffer);
     const signature = inspectFileSignature(fileBuffer, mimeType, originalName);
     const verifiedMime = signature.isVerified ? signature.detectedMime : (mimeType || 'application/octet-stream');
 
-    const privacyReport = inspectImagePrivacy(fileBuffer, verifiedMime);
-    const hasLocationData = privacyReport.hasGps;
+    const hasLocationData = verifiedMime.startsWith('image/')
+      ? inspectImagePrivacy(fileBuffer, verifiedMime).hasGps
+      : false;
 
     const isTemporary = req.body.isTemporary === 'true' || req.body.isTemporary === true;
     const ttlDuration = req.body.ttlDuration || null;
@@ -1631,6 +1677,8 @@ export const uploadFinish = async (req: Request, res: Response): Promise<void> =
         ttlExpiresAt = calculateTtlExpiry(ttlDuration);
       }
     }
+
+    const finalName = await namePromise;
 
     const dbFile = await prisma.file.create({
       data: {
@@ -1656,7 +1704,8 @@ export const uploadFinish = async (req: Request, res: Response): Promise<void> =
       updateFolderSize(parsedFolderId, Number(size)).catch(console.error);
     }
 
-    await fs.promises.unlink(tempFilePath).catch(() => {});
+    // Clean up temp chunk files asynchronously after response is queued
+    Promise.all(filesToCleanup.map((p) => fs.promises.unlink(p).catch(() => {}))).catch(() => {});
     res.status(201).json(dbFile);
   } catch (error) {
     console.error('uploadFinish error:', error);
@@ -1666,12 +1715,22 @@ export const uploadFinish = async (req: Request, res: Response): Promise<void> =
 
 export const uploadCancel = async (req: Request, res: Response): Promise<void> => {
   try {
-    const uploadId = req.params.uploadId as string;
-    const tempFilePath = path.join(__dirname, '../../uploads/temp', uploadId);
+    const safeUploadId = path.basename(String(req.params.uploadId || ''));
+    const tempFilePath = path.join(TEMP_UPLOAD_DIR, safeUploadId);
 
+    const cleanupTasks: Promise<void>[] = [];
     if (fs.existsSync(tempFilePath)) {
-      await fs.promises.unlink(tempFilePath).catch(() => {});
+      cleanupTasks.push(fs.promises.unlink(tempFilePath).catch(() => {}));
     }
+    if (fs.existsSync(TEMP_UPLOAD_DIR)) {
+      const entries = await fs.promises.readdir(TEMP_UPLOAD_DIR).catch(() => [] as string[]);
+      for (const entry of entries) {
+        if (entry.startsWith(`${safeUploadId}.part.`)) {
+          cleanupTasks.push(fs.promises.unlink(path.join(TEMP_UPLOAD_DIR, entry)).catch(() => {}));
+        }
+      }
+    }
+    await Promise.all(cleanupTasks);
     res.json({ message: 'Upload cancelled' });
   } catch (error) {
     console.error('uploadCancel error:', error);

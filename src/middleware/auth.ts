@@ -19,8 +19,26 @@ const parseCookies = (rc: string | undefined): Record<string, string> => {
 
 const sessionCache = new Map<string, { userId: string; expiresAt: number }>();
 
+export const primeSessionCache = (token: string, userId: string, expiresAtMs: number) => {
+  if (sessionCache.size > 5000) {
+    const now = Date.now();
+    for (const [k, v] of sessionCache.entries()) {
+      if (v.expiresAt <= now) sessionCache.delete(k);
+    }
+  }
+  sessionCache.set(token, { userId, expiresAt: expiresAtMs });
+};
+
 export const invalidateSessionCache = (token: string) => {
   sessionCache.delete(token);
+};
+
+export const invalidateUserSessionCache = (userId: string, exceptToken?: string) => {
+  for (const [k, v] of sessionCache.entries()) {
+    if (v.userId === userId && k !== exceptToken) {
+      sessionCache.delete(k);
+    }
+  }
 };
 
 export const authenticateToken = async (req: AuthRequest, res: Response, next: NextFunction): Promise<void> => {

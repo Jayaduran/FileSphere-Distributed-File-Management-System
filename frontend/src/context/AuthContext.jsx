@@ -73,7 +73,7 @@ export function AuthProvider({ children }) {
     } finally {
       setLoading(false);
     }
-  }, [login]);
+  }, []);
 
   const logout = useCallback(() => {
     localStorage.removeItem('token');

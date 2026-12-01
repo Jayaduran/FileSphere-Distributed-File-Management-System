@@ -2,6 +2,7 @@ import { Request, Response } from 'express';
 import crypto from 'crypto';
 import jwt from 'jsonwebtoken';
 import prisma from '../config/db';
+import { primeSessionCache } from '../middleware/auth';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'fallback_secret';
 const RP_ID = process.env.RP_ID || 'localhost';
@@ -53,10 +54,14 @@ function parseAuthData(authData: Buffer) {
 export const getRegisterOptions = async (req: Request, res: Response): Promise<void> => {
   try {
     const userId = (req as any).user.id;
-    const user = await prisma.user.findUnique({ where: { id: userId } });
+    const challenge = base64url(crypto.randomBytes(32));
+
+    const [user, existingKeys] = await Promise.all([
+      prisma.user.findUnique({ where: { id: userId }, select: { id: true, email: true, name: true } }),
+      prisma.passkeyCredential.findMany({ where: { userId }, select: { credentialId: true } }),
+    ]);
     if (!user) { res.status(404).json({ message: 'User not found' }); return; }
 
-    const challenge = base64url(crypto.randomBytes(32));
     const userIdB64 = base64url(Buffer.from(userId));
 
     // Store challenge (expires in 5 minutes)
@@ -67,8 +72,6 @@ export const getRegisterOptions = async (req: Request, res: Response): Promise<v
         expiresAt: new Date(Date.now() + 5 * 60 * 1000),
       }
     });
-
-    const existingKeys = await prisma.passkeyCredential.findMany({ where: { userId } });
 
     res.json({
       challenge,
@@ -187,11 +190,13 @@ export const getAuthOptions = async (req: Request, res: Response): Promise<void>
     let allowCredentials: any[] = [];
 
     if (email) {
-      const user = await prisma.user.findUnique({ where: { email } });
+      const user = await prisma.user.findUnique({
+        where: { email },
+        select: { id: true, passkeys: { select: { credentialId: true } } },
+      });
       if (user) {
         userId = user.id;
-        const keys = await prisma.passkeyCredential.findMany({ where: { userId: user.id } });
-        allowCredentials = keys.map(k => ({ id: k.credentialId, type: 'public-key' }));
+        allowCredentials = user.passkeys.map(k => ({ id: k.credentialId, type: 'public-key' }));
       }
     }
 
@@ -228,42 +233,20 @@ export const verifyPasskey = async (req: Request, res: Response): Promise<void> 
       return;
     }
 
-    // Look up the credential
-    const credential = await prisma.passkeyCredential.findUnique({ where: { credentialId } });
-    if (!credential) {
-      res.status(401).json({ message: 'Passkey not found. Please register first.' });
-      return;
-    }
-
-    // Parse clientDataJSON
+    // Parse clientDataJSON before DB queries
     const clientDataJSON = JSON.parse(
       Buffer.from(fromBase64url(assertionResponse.clientDataJSON)).toString('utf8')
     );
 
-    // Verify challenge
-    const challengeRecord = await prisma.passkeyChallenge.findFirst({
-      where: {
-        challenge: clientDataJSON.challenge,
-        expiresAt: { gte: new Date() },
-      }
-    });
-
-    if (!challengeRecord) {
-      res.status(400).json({ message: 'Invalid or expired challenge' });
-      return;
-    }
-
-    // Verify origin
+    // Verify origin and authData early before hitting DB
     if (clientDataJSON.origin !== ORIGIN) {
       res.status(400).json({ message: 'Origin mismatch' });
       return;
     }
 
-    // Parse auth data
     const authDataBuf = fromBase64url(assertionResponse.authenticatorData);
     const parsed = parseAuthData(authDataBuf);
 
-    // Verify rpIdHash
     const expectedRpIdHash = crypto.createHash('sha256').update(RP_ID).digest();
     if (!parsed.rpIdHash.equals(expectedRpIdHash)) {
       res.status(400).json({ message: 'RP ID mismatch' });
@@ -275,45 +258,65 @@ export const verifyPasskey = async (req: Request, res: Response): Promise<void> 
       return;
     }
 
+    // Fetch credential + user + challenge in a single parallel roundtrip
+    const [credential, challengeRecord] = await Promise.all([
+      prisma.passkeyCredential.findUnique({
+        where: { credentialId },
+        include: {
+          user: {
+            select: { id: true, email: true, name: true, role: true, createdAt: true },
+          },
+        },
+      }),
+      prisma.passkeyChallenge.findFirst({
+        where: {
+          challenge: clientDataJSON.challenge,
+          expiresAt: { gte: new Date() },
+        },
+      }),
+    ]);
+
+    if (!credential || !credential.user) {
+      res.status(401).json({ message: 'Passkey not found. Please register first.' });
+      return;
+    }
+
+    if (!challengeRecord) {
+      res.status(400).json({ message: 'Invalid or expired challenge' });
+      return;
+    }
+
     // Update counter (replay attack prevention)
     if (parsed.signCount > 0 && parsed.signCount <= credential.counter) {
       res.status(400).json({ message: 'Replay attack detected' });
       return;
     }
 
-    await prisma.passkeyCredential.update({
-      where: { credentialId },
-      data: { counter: parsed.signCount },
-    });
-
-    // Clean up challenge
-    await prisma.passkeyChallenge.delete({ where: { id: challengeRecord.id } });
-
-    // Issue JWT
-    const user = await prisma.user.findUnique({ where: { id: credential.userId } });
-    if (!user) { res.status(404).json({ message: 'User not found' }); return; }
-
+    const user = credential.user;
     const token = jwt.sign({ id: user.id }, JWT_SECRET, { expiresIn: '1d' });
-
+    const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
     const ua = req.headers['user-agent'] || '';
     const device = ua.includes('Mobile') ? 'Mobile Device' : 'Desktop (Passkey)';
     const ipAddress = req.ip || '';
 
-    await prisma.session.upsert({
-      where: { token },
-      update: {
-        expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
-        device,
-        ipAddress,
-      },
-      create: {
-        token,
-        userId: user.id,
-        device,
-        ipAddress,
-        expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
-      }
-    });
+    primeSessionCache(token, user.id, expiresAt.getTime());
+
+    await Promise.all([
+      prisma.passkeyCredential.update({
+        where: { credentialId },
+        data: { counter: parsed.signCount },
+      }),
+      prisma.passkeyChallenge.delete({ where: { id: challengeRecord.id } }).catch(() => {}),
+      prisma.session.create({
+        data: {
+          token,
+          userId: user.id,
+          device,
+          ipAddress,
+          expiresAt,
+        },
+      }),
+    ]);
 
     res.setHeader('Set-Cookie', `token=${token}; Path=/; HttpOnly; Max-Age=86400; SameSite=Lax`);
     res.json({

@@ -4,10 +4,12 @@ import jwt from 'jsonwebtoken';
 import prisma from '../config/db';
 import { OAuth2Client } from 'google-auth-library';
 import transporter from '../config/mail';
+import { primeSessionCache, invalidateSessionCache, invalidateUserSessionCache } from '../middleware/auth';
 
 const client = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
 
 const JWT_SECRET = process.env.JWT_SECRET || 'fallback_secret';
+const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 
 const getDeviceFromUA = (ua: string | undefined): string => {
   if (!ua) return 'Unknown Device';
@@ -22,6 +24,30 @@ const getDeviceFromUA = (ua: string | undefined): string => {
   if (uaLower.includes('linux')) return 'Linux PC';
   return 'Desktop Device';
 };
+
+async function issueUserSession(req: Request, res: Response, userId: string): Promise<string> {
+  const token = jwt.sign({ id: userId }, JWT_SECRET, { expiresIn: '1d' });
+  const expiresAt = new Date(Date.now() + SESSION_TTL_MS);
+  const ua = req.headers['user-agent'];
+  const device = getDeviceFromUA(ua);
+  const ipAddress = req.ip || (req.headers['x-forwarded-for'] as string) || req.socket.remoteAddress;
+
+  // Prime in-memory session cache immediately so subsequent dashboard requests hit 0ms
+  primeSessionCache(token, userId, expiresAt.getTime());
+
+  await prisma.session.create({
+    data: {
+      token,
+      userId,
+      device,
+      ipAddress,
+      expiresAt,
+    },
+  });
+
+  res.setHeader('Set-Cookie', `token=${token}; Path=/; HttpOnly; Max-Age=86400; SameSite=Lax`);
+  return token;
+}
 
 export const register = async (req: Request, res: Response): Promise<void> => {
   try {
@@ -42,33 +68,16 @@ export const register = async (req: Request, res: Response): Promise<void> => {
         name,
         role: 'User',
       },
-    });
-
-    const token = jwt.sign({ id: user.id }, JWT_SECRET, { expiresIn: '1d' });
-
-    // Track active session
-    const ua = req.headers['user-agent'];
-    const device = getDeviceFromUA(ua);
-    const ipAddress = req.ip || (req.headers['x-forwarded-for'] as string) || req.socket.remoteAddress;
-
-    await prisma.session.upsert({
-      where: { token },
-      update: {
-        expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
-        device,
-        ipAddress,
+      select: {
+        id: true,
+        email: true,
+        name: true,
+        role: true,
+        createdAt: true,
       },
-      create: {
-        token,
-        userId: user.id,
-        device,
-        ipAddress,
-        expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000)
-      }
     });
 
-    // Set secure cookie
-    res.setHeader('Set-Cookie', `token=${token}; Path=/; HttpOnly; Max-Age=86400; SameSite=Lax`);
+    const token = await issueUserSession(req, res, user.id);
 
     res.status(201).json({
       message: 'User registered successfully',
@@ -91,7 +100,17 @@ export const login = async (req: Request, res: Response): Promise<void> => {
   try {
     const { email, password } = req.body;
 
-    const user = await prisma.user.findUnique({ where: { email } });
+    const user = await prisma.user.findUnique({
+      where: { email },
+      select: {
+        id: true,
+        email: true,
+        name: true,
+        role: true,
+        password: true,
+        createdAt: true,
+      },
+    });
     if (!user) {
       res.status(401).json({ message: 'Invalid credentials' });
       return;
@@ -108,31 +127,7 @@ export const login = async (req: Request, res: Response): Promise<void> => {
       return;
     }
 
-    const token = jwt.sign({ id: user.id }, JWT_SECRET, { expiresIn: '1d' });
-
-    // Track active session
-    const ua = req.headers['user-agent'];
-    const device = getDeviceFromUA(ua);
-    const ipAddress = req.ip || (req.headers['x-forwarded-for'] as string) || req.socket.remoteAddress;
-
-    await prisma.session.upsert({
-      where: { token },
-      update: {
-        expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
-        device,
-        ipAddress,
-      },
-      create: {
-        token,
-        userId: user.id,
-        device,
-        ipAddress,
-        expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000)
-      }
-    });
-
-    // Set secure cookie
-    res.setHeader('Set-Cookie', `token=${token}; Path=/; HttpOnly; Max-Age=86400; SameSite=Lax`);
+    const token = await issueUserSession(req, res, user.id);
 
     res.json({
       message: 'Login successful',
@@ -253,6 +248,7 @@ export const deleteSession = async (req: Request, res: Response): Promise<void> 
     }
 
     await prisma.session.delete({ where: { id } });
+    invalidateSessionCache(session.token);
     res.json({ message: 'Session revoked' });
   } catch (error) {
     console.error(error);
@@ -271,6 +267,7 @@ export const deleteAllSessions = async (req: Request, res: Response): Promise<vo
         token: { not: activeToken }
       }
     });
+    invalidateUserSessionCache(userId, activeToken);
 
     res.json({ message: 'All other sessions revoked successfully' });
   } catch (error) {
@@ -341,29 +338,7 @@ export const googleCallback = async (req: Request, res: Response): Promise<void>
       });
     }
 
-    const token = jwt.sign({ id: user.id }, JWT_SECRET, { expiresIn: '1d' });
-
-    const ua = req.headers['user-agent'];
-    const device = getDeviceFromUA(ua);
-    const ipAddress = req.ip || (req.headers['x-forwarded-for'] as string) || req.socket.remoteAddress;
-
-    await prisma.session.upsert({
-      where: { token },
-      update: {
-        expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
-        device,
-        ipAddress,
-      },
-      create: {
-        token,
-        userId: user.id,
-        device,
-        ipAddress,
-        expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000)
-      }
-    });
-
-    res.setHeader('Set-Cookie', `token=${token}; Path=/; HttpOnly; Max-Age=86400; SameSite=Lax`);
+    const token = await issueUserSession(req, res, user.id);
 
     res.redirect(`${frontendOrigin}/login?token=${token}&user=${encodeURIComponent(JSON.stringify({
       id: user.id,
@@ -413,29 +388,7 @@ export const verifyGoogleToken = async (req: Request, res: Response): Promise<vo
       });
     }
 
-    const token = jwt.sign({ id: user.id }, JWT_SECRET, { expiresIn: '1d' });
-
-    const ua = req.headers['user-agent'];
-    const device = getDeviceFromUA(ua);
-    const ipAddress = req.ip || (req.headers['x-forwarded-for'] as string) || req.socket.remoteAddress;
-
-    await prisma.session.upsert({
-      where: { token },
-      update: {
-        expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
-        device,
-        ipAddress,
-      },
-      create: {
-        token,
-        userId: user.id,
-        device,
-        ipAddress,
-        expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000)
-      }
-    });
-
-    res.setHeader('Set-Cookie', `token=${token}; Path=/; HttpOnly; Max-Age=86400; SameSite=Lax`);
+    const token = await issueUserSession(req, res, user.id);
 
     res.json({
       message: 'Login successful',
@@ -474,29 +427,7 @@ export const mockGoogleCallback = async (req: Request, res: Response): Promise<v
       });
     }
 
-    const token = jwt.sign({ id: user.id }, JWT_SECRET, { expiresIn: '1d' });
-
-    const ua = req.headers['user-agent'];
-    const device = getDeviceFromUA(ua);
-    const ipAddress = req.ip || (req.headers['x-forwarded-for'] as string) || req.socket.remoteAddress;
-
-    await prisma.session.upsert({
-      where: { token },
-      update: {
-        expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
-        device,
-        ipAddress,
-      },
-      create: {
-        token,
-        userId: user.id,
-        device,
-        ipAddress,
-        expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000)
-      }
-    });
-
-    res.setHeader('Set-Cookie', `token=${token}; Path=/; HttpOnly; Max-Age=86400; SameSite=Lax`);
+    const token = await issueUserSession(req, res, user.id);
 
     res.json({
       message: 'Login successful',
@@ -522,6 +453,7 @@ export const deleteAccount = async (req: Request, res: Response): Promise<void> 
     await prisma.user.delete({
       where: { id: userId }
     });
+    invalidateUserSessionCache(userId);
 
     res.setHeader('Set-Cookie', 'token=; Path=/; HttpOnly; Max-Age=0; SameSite=Lax');
     res.json({ message: 'Account deleted successfully' });
@@ -627,6 +559,7 @@ export const resetPassword = async (req: Request, res: Response): Promise<void> 
     await prisma.session.deleteMany({
       where: { userId: user.id }
     }).catch(() => {});
+    invalidateUserSessionCache(user.id);
 
     res.json({ message: 'Password has been reset successfully' });
   } catch (error) {

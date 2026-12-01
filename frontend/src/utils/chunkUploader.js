@@ -2,6 +2,7 @@ import api from '../services/api';
 
 const CHUNK_SIZE = 1024 * 1024 * 8; // 8MB per chunk
 const DIRECT_UPLOAD_LIMIT = 1024 * 1024 * 50; // 50MB direct high-speed upload
+const CHUNK_CONCURRENCY = 3; // Parallel chunk uploads for files > 50MB
 
 export class ChunkUploader {
   constructor(fileBlob, folderId, batchId, onProgress, onStatusChange) {
@@ -12,9 +13,11 @@ export class ChunkUploader {
     this.name = fileBlob.name;
     this.totalChunks = fileBlob.size <= DIRECT_UPLOAD_LIMIT ? 1 : Math.ceil(fileBlob.size / CHUNK_SIZE) || 1;
     this.chunkIndex = 0;
+    this.completedChunks = new Set();
+    this.chunkBytesLoaded = new Map();
     this.progress = 0;
     this.status = 'pending'; // pending, uploading, paused, cancelled, completed, error
-    this.controller = null;
+    this.controllers = new Set();
     this.dbId = null;
     this.uploadedFile = null;
 
@@ -23,9 +26,16 @@ export class ChunkUploader {
     this._lastProgressTime = 0;
   }
 
+  _abortActive() {
+    for (const ctrl of this.controllers) {
+      try { ctrl.abort(); } catch (e) {}
+    }
+    this.controllers.clear();
+  }
+
   // Throttle progress updates to at most once per 80ms to keep main thread completely unblocked (60fps)
   _reportProgress(newPercent) {
-    const clamped = Math.min(99, Math.max(0, newPercent));
+    const clamped = Math.min(99, Math.max(this.progress, newPercent));
     const now = Date.now();
     if (clamped !== this.progress && (now - this._lastProgressTime > 80 || clamped === 99 || clamped === 0)) {
       this._lastProgressTime = now;
@@ -34,6 +44,16 @@ export class ChunkUploader {
         this.onProgress(this);
       }
     }
+  }
+
+  _recomputeChunkProgress() {
+    if (!this.fileBlob.size) return;
+    let loaded = 0;
+    for (const bytes of this.chunkBytesLoaded.values()) {
+      loaded += bytes;
+    }
+    const pct = Math.round((loaded * 100) / this.fileBlob.size);
+    this._reportProgress(pct);
   }
 
   // Called by the queue runner — begins or resumes uploading
@@ -48,9 +68,7 @@ export class ChunkUploader {
   pause() {
     if (this.status === 'uploading' || this.status === 'pending') {
       this.status = 'paused';
-      if (this.controller) {
-        try { this.controller.abort(); } catch (e) {}
-      }
+      this._abortActive();
       this.onStatusChange(this);
     }
   }
@@ -67,13 +85,11 @@ export class ChunkUploader {
   async cancel() {
     const wasUploading = this.status === 'uploading';
     this.status = 'cancelled';
-    if (this.controller) {
-      try { this.controller.abort(); } catch (e) {}
-    }
+    this._abortActive();
     this.onStatusChange(this);
 
     // Call server cleanup in background if chunks were sent
-    if (wasUploading || this.chunkIndex > 0) {
+    if (wasUploading || this.completedChunks.size > 0 || this.chunkIndex > 0) {
       api.delete(`/files/upload-cancel/${this.uploadId}`).catch(() => {});
     }
   }
@@ -88,70 +104,98 @@ export class ChunkUploader {
           formData.append('folderId', this.folderId);
         }
 
-        this.controller = new AbortController();
+        const ctrl = new AbortController();
+        this.controllers.add(ctrl);
 
-        const res = await api.post('/files/upload', formData, {
-          signal: this.controller.signal,
-          headers: { 'Content-Type': 'multipart/form-data' },
-          onUploadProgress: (progressEvent) => {
-            if (this.status !== 'uploading') return;
-            if (progressEvent.total) {
-              const pct = Math.round((progressEvent.loaded * 100) / progressEvent.total);
-              this._reportProgress(pct);
+        try {
+          const res = await api.post('/files/upload', formData, {
+            signal: ctrl.signal,
+            headers: { 'Content-Type': 'multipart/form-data' },
+            onUploadProgress: (progressEvent) => {
+              if (this.status !== 'uploading') return;
+              if (progressEvent.total) {
+                const pct = Math.round((progressEvent.loaded * 100) / progressEvent.total);
+                this._reportProgress(pct);
+              }
             }
-          }
-        });
+          });
 
-        if (this.status === 'cancelled' || this.status === 'paused') return;
+          if (this.status === 'cancelled' || this.status === 'paused') return;
 
-        this.uploadedFile = res.data;
-        this.dbId = res.data.id;
-        this.progress = 100;
-        this.status = 'completed';
-        this.onStatusChange(this);
+          this.uploadedFile = res.data;
+          this.dbId = res.data.id;
+          this.progress = 100;
+          this.status = 'completed';
+          this.onStatusChange(this);
+        } finally {
+          this.controllers.delete(ctrl);
+        }
         return;
       }
 
-      // Chunked upload logic for larger files (> 50MB)
-      while (this.chunkIndex < this.totalChunks && this.status === 'uploading') {
-        const start = this.chunkIndex * CHUNK_SIZE;
-        const end = Math.min(start + CHUNK_SIZE, this.fileBlob.size);
-        const chunkBlob = this.fileBlob.slice(start, end);
-
-        const formData = new FormData();
-        formData.append('chunk', chunkBlob, this.name);
-        formData.append('uploadId', this.uploadId);
-
-        this.controller = new AbortController();
-
-        await api.post('/files/upload-chunk', formData, {
-          signal: this.controller.signal,
-          headers: { 'Content-Type': 'multipart/form-data' },
-          onUploadProgress: (progressEvent) => {
-            if (this.status !== 'uploading') return;
-            if (progressEvent.total) {
-              const chunkProgress = progressEvent.loaded / progressEvent.total;
-              const overallPercent = Math.round(((this.chunkIndex + chunkProgress) / this.totalChunks) * 100);
-              this._reportProgress(overallPercent);
-            }
-          }
-        });
-
-        if (this.status !== 'uploading') return;
-
-        this.chunkIndex++;
-        const overallPercent = Math.round((this.chunkIndex / this.totalChunks) * 100);
-        this._reportProgress(overallPercent);
+      // Parallel chunked upload for larger files (> 50MB)
+      const pendingIndices = [];
+      for (let i = 0; i < this.totalChunks; i++) {
+        if (!this.completedChunks.has(i)) pendingIndices.push(i);
       }
 
+      let cursor = 0;
+      const uploadWorker = async () => {
+        while (this.status === 'uploading') {
+          const nextPos = cursor++;
+          if (nextPos >= pendingIndices.length) break;
+          const idx = pendingIndices[nextPos];
+
+          const start = idx * CHUNK_SIZE;
+          const end = Math.min(start + CHUNK_SIZE, this.fileBlob.size);
+          const chunkBlob = this.fileBlob.slice(start, end);
+          const expectedChunkBytes = end - start;
+
+          const formData = new FormData();
+          formData.append('chunk', chunkBlob, this.name);
+          formData.append('uploadId', this.uploadId);
+          formData.append('chunkIndex', String(idx));
+
+          const ctrl = new AbortController();
+          this.controllers.add(ctrl);
+
+          try {
+            await api.post('/files/upload-chunk', formData, {
+              signal: ctrl.signal,
+              headers: { 'Content-Type': 'multipart/form-data' },
+              onUploadProgress: (progressEvent) => {
+                if (this.status !== 'uploading') return;
+                const loaded = progressEvent.total
+                  ? Math.min(expectedChunkBytes, Math.round((progressEvent.loaded / progressEvent.total) * expectedChunkBytes))
+                  : Math.min(expectedChunkBytes, progressEvent.loaded);
+                this.chunkBytesLoaded.set(idx, loaded);
+                this._recomputeChunkProgress();
+              }
+            });
+          } finally {
+            this.controllers.delete(ctrl);
+          }
+
+          if (this.status !== 'uploading') return;
+          this.completedChunks.add(idx);
+          this.chunkBytesLoaded.set(idx, expectedChunkBytes);
+          this.chunkIndex = this.completedChunks.size;
+          this._recomputeChunkProgress();
+        }
+      };
+
+      const workerCount = Math.min(CHUNK_CONCURRENCY, pendingIndices.length);
+      await Promise.all(Array.from({ length: workerCount }, () => uploadWorker()));
+
       // All chunks sent and still in uploading state — finalize
-      if (this.status === 'uploading' && this.chunkIndex === this.totalChunks) {
+      if (this.status === 'uploading' && this.completedChunks.size === this.totalChunks) {
         const finishData = {
           uploadId: this.uploadId,
           originalName: this.name,
           mimeType: this.fileBlob.type,
           size: this.fileBlob.size,
-          folderId: this.folderId
+          folderId: this.folderId,
+          totalChunks: this.totalChunks,
         };
         const res = await api.post('/files/upload-finish', finishData);
         if (this.status === 'cancelled' || this.status === 'paused') return;

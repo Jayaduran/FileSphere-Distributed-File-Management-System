@@ -309,14 +309,17 @@ export const uploadToDropBox = async (req: Request, res: Response): Promise<void
     const uploaderName = (req.body.uploaderName || 'Anonymous Guest').trim().substring(0, 80);
     const uploaderNote = (req.body.uploaderNote || '').trim().substring(0, 500);
 
-    // Resolve collision-proof file name in target folder
-    const finalName = await resolveUniqueFileName(file.originalname, dropBox.folderId, dropBox.userId);
+    // Overlap DB collision check with synchronous CPU signature/privacy/hash work
+    const namePromise = resolveUniqueFileName(file.originalname, dropBox.folderId, dropBox.userId);
 
     const signature = inspectFileSignature(file.buffer, file.mimetype, file.originalname);
     const verifiedMime = signature.isVerified ? signature.detectedMime : file.mimetype;
 
-    const privacyReport = inspectImagePrivacy(file.buffer, verifiedMime);
+    const hasLocationData = verifiedMime.startsWith('image/')
+      ? inspectImagePrivacy(file.buffer, verifiedMime).hasGps
+      : false;
     const contentHash = computeBufferHash(file.buffer);
+    const finalName = await namePromise;
 
     // Atomic transaction: create file and increment dropBox.uploadCount
     const [dbFile] = await prisma.$transaction([
@@ -331,7 +334,7 @@ export const uploadToDropBox = async (req: Request, res: Response): Promise<void
           folderId: dropBox.folderId,
           userId: dropBox.userId,
           isExifStripped: false,
-          hasLocationData: privacyReport.hasGps,
+          hasLocationData,
           isDropBoxUpload: true,
           uploaderName,
           uploaderNote: uploaderNote || null,

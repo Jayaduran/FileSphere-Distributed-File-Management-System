@@ -1295,6 +1295,15 @@ function PrivacyShieldModal({ item, onClose, getFilePrivacyReport, stripFilePriv
   );
 }
 
+const PALETTE_COLORS = [
+  { hex: '#3F6B4F', name: 'Forest Green' },
+  { hex: '#D97706', name: 'Warm Amber' },
+  { hex: '#A23B2E', name: 'Crimson Red' },
+  { hex: '#2563EB', name: 'Ocean Blue' },
+  { hex: '#7C3AED', name: 'Plum Purple' },
+  { hex: '#6B7280', name: 'Slate Gray' },
+];
+
 function OrganizeModal({ item, currentColor, currentTag, onClose, onSave }) {
   const [selectedColor, setSelectedColor] = useState(currentColor || '');
   const [tag, setTag] = useState(currentTag || '');
