@@ -3406,7 +3406,7 @@ export default function Dashboard() {
                       }
                     }
                   }}
-                  onDoubleClick={f.type === 'folder' ? () => openFolder(f.id, f.name) : () => setPreviewFile(f)}
+                  onDoubleClick={f.isOptimistic ? undefined : (f.type === 'folder' ? () => openFolder(f.id, f.name) : () => setPreviewFile(f))}
                 >
                   <td style={{ textAlign: 'center' }} onClick={e => e.stopPropagation()}>
                     <input type="checkbox" checked={selectedItems.includes(f.id)} onChange={() => toggleSelection(f.id)} style={{ cursor: 'pointer' }} />

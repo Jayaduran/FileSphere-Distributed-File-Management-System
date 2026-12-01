@@ -23,6 +23,10 @@ export const formatDateTime = (dateVal) => {
 export function FilesProvider({ children }) {
   const { user } = useAuth();
   const [files, setFiles] = useState([]);
+  const filesRef = useRef([]);
+  useEffect(() => {
+    filesRef.current = files;
+  }, [files]);
   const [storage, setStorage] = useState({ usedBytes: 0, limitBytes: 10 * 1024 * 1024 * 1024 });
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
@@ -671,76 +675,157 @@ export function FilesProvider({ children }) {
     }
   }, []);
 
-  const toggleStar = useCallback(async (id) => {
-    setFiles(prev => prev.map(f => f.id === id ? { ...f, starred: !f.starred } : f));
-    try {
-      const item = files.find(f => f.id === id);
-      if (item) {
-        if (item.type === 'folder') await api.post(`/folders/${id}/star`);
-        else await api.post(`/files/${id}/star`);
-      }
-    } catch (err) {
-      console.error(err);
-      setFiles(prev => prev.map(f => f.id === id ? { ...f, starred: !f.starred } : f));
+  // Helper to locate an item in current state or any cached view
+  const findItemEverywhere = useCallback((id) => {
+    const inState = filesRef.current.find(f => f.id === id);
+    if (inState) return inState;
+    for (const items of viewCache.current.values()) {
+      const found = items.find(f => f.id === id);
+      if (found) return found;
     }
-  }, [files]);
+    return null;
+  }, []);
 
-  const toggleShare = useCallback(async (id) => {
-    setFiles(prev => prev.map(f => f.id === id ? { ...f, shared: !f.shared } : f));
-    try {
-      const item = files.find(f => f.id === id);
-      if (item) {
-        let res;
-        if (item.type === 'folder') res = await api.post(`/folders/${id}/share`);
-        else res = await api.post(`/files/${id}/share`);
-        if (res.data) {
-          setFiles(prev => prev.map(f => f.id === id ? { ...f, shared: res.data.isPublic, publicLinkToken: res.data.publicLinkToken } : f));
+  // Synchronize item updates or removals dynamically across active state and every cached view
+  const syncItemAcrossViews = useCallback((id, patchOrNull, opts = {}) => {
+    const { removePermanently = false } = opts;
+
+    const applyUpdate = (list) => {
+      if (removePermanently || patchOrNull === null) {
+        return list.filter(f => f.id !== id);
+      }
+      return list.map(f => (f.id === id ? { ...f, ...patchOrNull } : f));
+    };
+
+    setFiles(prev => applyUpdate(prev));
+
+    const existing = findItemEverywhere(id);
+    const nextItem = patchOrNull && existing ? { ...existing, ...patchOrNull } : null;
+
+    for (const [key, items] of viewCache.current.entries()) {
+      let nextList = applyUpdate(items);
+
+      if (nextItem) {
+        const isTrashed = nextItem.status === 'trash';
+        const isTrashCache = key.startsWith('trash_');
+        const isStarredCache = key.startsWith('starred_');
+        const isSharedByMeCache = key.startsWith('shared-by-me_') || key === 'shared_root_';
+        const isFolderCache = key.startsWith('folder_');
+        const isRecentOrStorageCache = key.startsWith('recent_') || key.startsWith('storage_');
+
+        if (isTrashCache) {
+          if (isTrashed) {
+            if (!nextList.some(f => f.id === id)) nextList = [nextItem, ...nextList];
+          } else {
+            nextList = nextList.filter(f => f.id !== id);
+          }
+        } else if (isTrashed) {
+          nextList = nextList.filter(f => f.id !== id);
+        } else {
+          if (isStarredCache) {
+            if (nextItem.starred) {
+              if (!nextList.some(f => f.id === id)) nextList = [nextItem, ...nextList];
+            } else {
+              nextList = nextList.filter(f => f.id !== id);
+            }
+          }
+          if (isSharedByMeCache) {
+            const isSharedByMe = Boolean(nextItem.shared || nextItem.sharedWithUser || nextItem.shareScope === 'by-me');
+            if (isSharedByMe) {
+              if (!nextList.some(f => f.id === id)) nextList = [nextItem, ...nextList];
+            } else if (!nextItem.sharedBy) {
+              nextList = nextList.filter(f => f.id !== id);
+            }
+          }
+          if (isFolderCache && patchOrNull && patchOrNull.status === 'active') {
+            const targetFolderKey = `folder_${nextItem.folderId || 'root'}_`;
+            if (key === targetFolderKey && !nextList.some(f => f.id === id)) {
+              nextList = [nextItem, ...nextList];
+            }
+          }
+          if (isRecentOrStorageCache && patchOrNull && patchOrNull.status === 'active') {
+            if (!nextList.some(f => f.id === id)) nextList = [nextItem, ...nextList];
+          }
         }
       }
+
+      viewCache.current.set(key, nextList);
+    }
+  }, [findItemEverywhere]);
+
+  const toggleStar = useCallback(async (id) => {
+    const item = findItemEverywhere(id);
+    if (!item) return;
+    const nextStarred = !item.starred;
+    syncItemAcrossViews(id, { starred: nextStarred });
+    try {
+      if (item.type === 'folder') await api.post(`/folders/${id}/star`);
+      else await api.post(`/files/${id}/star`);
     } catch (err) {
       console.error(err);
-      setFiles(prev => prev.map(f => f.id === id ? { ...f, shared: !f.shared } : f));
+      syncItemAcrossViews(id, { starred: item.starred });
     }
-  }, [files]);
+  }, [findItemEverywhere, syncItemAcrossViews]);
+
+  const toggleShare = useCallback(async (id) => {
+    const item = findItemEverywhere(id);
+    if (!item) return;
+    const nextShared = !item.shared;
+    syncItemAcrossViews(id, { shared: nextShared });
+    try {
+      let res;
+      if (item.type === 'folder') res = await api.post(`/folders/${id}/share`);
+      else res = await api.post(`/files/${id}/share`);
+      if (res.data) {
+        syncItemAcrossViews(id, {
+          shared: res.data.isPublic,
+          publicLinkToken: res.data.publicLinkToken,
+        });
+      }
+    } catch (err) {
+      console.error(err);
+      syncItemAcrossViews(id, { shared: item.shared, publicLinkToken: item.publicLinkToken });
+    }
+  }, [findItemEverywhere, syncItemAcrossViews]);
 
   const moveToTrash = useCallback(async (id) => {
-    const item = files.find(f => f.id === id);
-    setFiles(prev => prev.map(f => f.id === id ? { ...f, status: 'trash' } : f));
+    const item = findItemEverywhere(id);
+    syncItemAcrossViews(id, { status: 'trash' });
     try {
       if (item?.type === 'folder') await api.delete(`/folders/${id}`);
       else await api.delete(`/files/${id}`);
       fetchStorageStats();
     } catch (err) {
       console.error(err);
-      if (item) setFiles(prev => prev.map(f => f.id === id ? { ...f, status: item.status } : f));
+      if (item) syncItemAcrossViews(id, { status: item.status || 'active' });
     }
-  }, [files, fetchStorageStats]);
+  }, [findItemEverywhere, syncItemAcrossViews, fetchStorageStats]);
 
   const restoreItem = useCallback(async (id) => {
-    const item = files.find(f => f.id === id);
-    setFiles(prev => prev.map(f => f.id === id ? { ...f, status: 'active' } : f));
+    const item = findItemEverywhere(id);
+    syncItemAcrossViews(id, { status: 'active' });
     try {
       if (item?.type === 'folder') await api.post(`/folders/${id}/restore`);
       else await api.post(`/files/${id}/restore`);
       fetchStorageStats();
     } catch (err) {
       console.error(err);
-      if (item) setFiles(prev => prev.map(f => f.id === id ? { ...f, status: 'trash' } : f));
+      if (item) syncItemAcrossViews(id, { status: 'trash' });
     }
-  }, [files, fetchStorageStats]);
+  }, [findItemEverywhere, syncItemAcrossViews, fetchStorageStats]);
 
   const deleteItemPermanently = useCallback(async (id) => {
+    const item = findItemEverywhere(id);
     permanentlyDeletedIds.current.add(id);
-    setFiles(prev => prev.filter(f => f.id !== id));
+    syncItemAcrossViews(id, null, { removePermanently: true });
     try {
-      const item = files.find(f => f.id === id);
       if (item?.type === 'folder') await api.delete(`/folders/${id}/permanent`);
       else await api.delete(`/files/${id}/permanent`);
       fetchStorageStats();
     } catch (err) {
       console.error(err);
     }
-  }, [files, fetchStorageStats]);
+  }, [findItemEverywhere, syncItemAcrossViews, fetchStorageStats]);
 
   const renameItem = useCallback(async (id, newName, isFolder = false) => {
     const cleanName = newName.trim();
@@ -861,32 +946,34 @@ export function FilesProvider({ children }) {
       const res = await api.post(endpoint, options);
       const token = res.data.publicLinkToken;
 
-      setFiles(prev => prev.map(f => f.id === id ? { ...f, publicLinkToken: token, shared: true } : f));
-      for (const [key, items] of viewCache.current.entries()) {
-        viewCache.current.set(key, items.map(f => f.id === id ? { ...f, publicLinkToken: token, shared: true } : f));
-      }
+      syncItemAcrossViews(id, {
+        publicLinkToken: token,
+        shared: true,
+        ...(res.data.burnAfterRead !== undefined && { burnAfterRead: res.data.burnAfterRead }),
+        ...(res.data.maxDownloads !== undefined && { maxDownloads: res.data.maxDownloads }),
+        ...(res.data.linkExpiresAt !== undefined && { linkExpiresAt: res.data.linkExpiresAt }),
+        ...(res.data.burnFileOnExpiry !== undefined && { burnFileOnExpiry: res.data.burnFileOnExpiry }),
+        ...(res.data.stripExifOnShare !== undefined && { stripExifOnShare: res.data.stripExifOnShare }),
+      });
       return res.data;
     } catch (err) {
       console.error(err);
       throw new Error(err.response?.data?.message || err.message);
     }
-  }, []);
+  }, [syncItemAcrossViews]);
 
   const revokePublicLink = useCallback(async (id, isFolder = false) => {
     try {
       const endpoint = isFolder ? `/folders/${id}/public-link` : `/files/${id}/revoke-link`;
       const res = await api.delete(endpoint);
 
-      setFiles(prev => prev.map(f => f.id === id ? { ...f, publicLinkToken: null, shared: false } : f));
-      for (const [key, items] of viewCache.current.entries()) {
-        viewCache.current.set(key, items.map(f => f.id === id ? { ...f, publicLinkToken: null, shared: false } : f));
-      }
+      syncItemAcrossViews(id, { publicLinkToken: null, shared: false });
       return res.data;
     } catch (err) {
       console.error(err);
       throw new Error(err.response?.data?.message || err.message);
     }
-  }, []);
+  }, [syncItemAcrossViews]);
 
   const fetchItemShares = useCallback(async (id) => {
     try {

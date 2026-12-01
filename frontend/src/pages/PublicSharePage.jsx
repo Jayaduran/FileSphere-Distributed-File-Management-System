@@ -94,6 +94,8 @@ export default function PublicSharePage() {
   const [requestSent, setRequestSent] = useState(false);
   const [requestError, setRequestError] = useState(null);
 
+  const modeParam = searchParams.get('mode') || searchParams.get('permission') || '';
+
   const fetchItem = useCallback(async (targetSubfolderId = null) => {
     if (!token) {
       setLoading(false);
@@ -101,13 +103,34 @@ export default function PublicSharePage() {
       return;
     }
     const cleanToken = cleanTokenString(token);
-    setLoading(true);
+    const cacheKey = `fs_share_${cleanToken}_${targetSubfolderId || 'root'}_${modeParam}`;
+    let hasCached = false;
+
+    // 0ms SWR cache hit so navigating or revisiting loads instantly while revalidating in background
+    try {
+      const rawCached = sessionStorage.getItem(cacheKey);
+      if (rawCached) {
+        const cachedData = JSON.parse(rawCached);
+        const isExpired = cachedData?.item?.linkExpiresAt
+          ? new Date(cachedData.item.linkExpiresAt).getTime() <= Date.now()
+          : false;
+        if (cachedData && !cachedData.item?.isBurned && !isExpired) {
+          setData(cachedData);
+          setActiveSubfolderId(targetSubfolderId);
+          setLoading(false);
+          hasCached = true;
+        }
+      }
+    } catch (_) {}
+
+    if (!hasCached) {
+      setLoading(true);
+    }
     setError(null);
     setRestrictedInfo(null);
 
     const params = new URLSearchParams();
     if (targetSubfolderId) params.set('subfolderId', targetSubfolderId);
-    const modeParam = searchParams.get('mode') || searchParams.get('permission');
     if (modeParam) params.set('mode', modeParam);
     const queryParam = params.toString() ? `?${params.toString()}` : '';
 
@@ -116,6 +139,7 @@ export default function PublicSharePage() {
       if (res.data?.item) {
         const isExpired = res.data.item.linkExpiresAt ? new Date(res.data.item.linkExpiresAt).getTime() <= Date.now() : false;
         if (res.data.item.isBurned || isExpired) {
+          try { sessionStorage.removeItem(cacheKey); } catch (_) {}
           setBurnedInfo({
             burned: true,
             burnedReason: res.data.item.burnedReason || (isExpired ? 'EXPIRED' : 'BURNED'),
@@ -126,12 +150,15 @@ export default function PublicSharePage() {
           return;
         }
       }
+      try { sessionStorage.setItem(cacheKey, JSON.stringify(res.data)); } catch (_) {}
       setData(res.data);
       setActiveSubfolderId(targetSubfolderId);
       setRestrictedInfo(null);
       setBurnedInfo(null);
     } catch (err) {
       console.error('Fetch public item error:', err);
+      try { sessionStorage.removeItem(cacheKey); } catch (_) {}
+      setData(null);
       if (err.response?.status === 410 || err.response?.data?.burned) {
         setBurnedInfo(err.response?.data || { burned: true });
         setError(null);
@@ -149,7 +176,7 @@ export default function PublicSharePage() {
     } finally {
       setLoading(false);
     }
-  }, [token, searchParams]);
+  }, [token, modeParam]);
 
   useEffect(() => {
     fetchItem(null);

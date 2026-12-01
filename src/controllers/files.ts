@@ -21,18 +21,19 @@ import { inspectImagePrivacy, stripImageMetadata } from '../utils/exifStripper';
 import { calculateTtlExpiry, runTtlCleanupJob } from '../utils/ttlLifecycle';
 
 export function getOptionalAuthUser(req: Request): { id: string; email?: string; name?: string } | null {
+  const secret = process.env.JWT_SECRET || 'fallback_secret';
   try {
     const authHeader = req.headers.authorization;
     if (authHeader && authHeader.startsWith('Bearer ')) {
       const token = authHeader.substring(7);
-      const decoded = jwt.verify(token, process.env.JWT_SECRET || 'your-secret-key') as any;
+      const decoded = jwt.verify(token, secret) as any;
       if (decoded && decoded.id) {
         return decoded;
       }
     }
     const queryToken = (req.query.token as string) || (req.query.auth_token as string);
     if (queryToken && queryToken.length > 30) {
-      const decoded = jwt.verify(queryToken, process.env.JWT_SECRET || 'your-secret-key') as any;
+      const decoded = jwt.verify(queryToken, secret) as any;
       if (decoded && decoded.id) {
         return decoded;
       }
@@ -695,18 +696,14 @@ export const getPublicItemInfo = async (req: Request, res: Response): Promise<vo
 
     const cleanToken = verified.cleanToken;
     const authUser = getOptionalAuthUser(req);
+    const subfolderId = (req.query.subfolderId as string) || '';
+    const tokenVariants = cleanToken === token ? [cleanToken] : [cleanToken, token];
+    const tokenOrClauses = tokenVariants.flatMap((t) => [{ publicLinkToken: t }, { id: t }]);
 
-    // 1. Ultra-fast parallel lookup for file or folder
+    // 1. Ultra-fast parallel lookup for file or folder (skip unneeded joins for guests / subfolders)
     const [file, folder] = await Promise.all([
       prisma.file.findFirst({
-        where: {
-          OR: [
-            { publicLinkToken: cleanToken },
-            { id: cleanToken },
-            { publicLinkToken: token },
-            { id: token },
-          ],
-        },
+        where: { OR: tokenOrClauses },
         select: {
           id: true,
           name: true,
@@ -735,47 +732,48 @@ export const getPublicItemInfo = async (req: Request, res: Response): Promise<vo
           user: {
             select: { id: true, name: true, email: true },
           },
-          shares: {
-            select: {
-              id: true,
-              userId: true,
-              permission: true,
-              user: { select: { id: true, name: true, email: true } },
-            },
-          },
+          ...(authUser
+            ? {
+                shares: {
+                  where: { userId: authUser.id },
+                  select: {
+                    id: true,
+                    userId: true,
+                    permission: true,
+                  },
+                },
+              }
+            : {}),
         },
       }),
       prisma.folder.findFirst({
-        where: {
-          OR: [
-            { publicLinkToken: cleanToken },
-            { id: cleanToken },
-            { publicLinkToken: token },
-            { id: token },
-          ],
-        },
+        where: { OR: tokenOrClauses },
         include: {
           user: { select: { name: true, email: true } },
-          files: {
-            where: { isTrashed: false },
-            select: {
-              id: true,
-              name: true,
-              originalName: true,
-              mimeType: true,
-              size: true,
-              createdAt: true,
-            },
-          },
-          children: {
-            where: { isTrashed: false },
-            select: {
-              id: true,
-              name: true,
-              size: true,
-              createdAt: true,
-            },
-          },
+          ...(!subfolderId
+            ? {
+                files: {
+                  where: { isTrashed: false },
+                  select: {
+                    id: true,
+                    name: true,
+                    originalName: true,
+                    mimeType: true,
+                    size: true,
+                    createdAt: true,
+                  },
+                },
+                children: {
+                  where: { isTrashed: false },
+                  select: {
+                    id: true,
+                    name: true,
+                    size: true,
+                    createdAt: true,
+                  },
+                },
+              }
+            : {}),
         },
       }),
     ]);
@@ -812,7 +810,9 @@ export const getPublicItemInfo = async (req: Request, res: Response): Promise<vo
       }
 
       const isOwner = Boolean(authUser && authUser.id === file.userId);
-      const shareRecord = authUser ? file.shares.find(s => s.userId === authUser.id) : null;
+      const shareRecord = authUser && Array.isArray((file as any).shares)
+        ? (file as any).shares.find((s: any) => s.userId === authUser.id)
+        : null;
       const isCollaborator = Boolean(shareRecord);
       const hasDirectEditAccess = isOwner || shareRecord?.permission === 'EDIT';
 
@@ -1036,8 +1036,7 @@ export const getPublicItemInfo = async (req: Request, res: Response): Promise<vo
       });
 
       // Support navigating into subfolders within this public folder
-      let activeFolder = folder;
-      const subfolderId = req.query.subfolderId as string;
+      let activeFolder: any = folder;
       if (subfolderId && subfolderId !== folder.id) {
         const sub = await prisma.folder.findFirst({
           where: { id: subfolderId, userId: folder.userId, isTrashed: false },
