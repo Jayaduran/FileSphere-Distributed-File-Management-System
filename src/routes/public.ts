@@ -10,6 +10,10 @@ import {
   publicFolderUpload,
   publicFolderCreateFolder,
 } from '../controllers/folders';
+import {
+  getDropBoxPublicInfo,
+  uploadToDropBox,
+} from '../controllers/dropbox';
 import { upload } from '../config/multer';
 
 const router = Router();
@@ -24,6 +28,10 @@ router.post('/files/link/:token/request-access', requestPublicEditAccess);
 router.post('/folders/link/:token/request-access', requestPublicEditAccess);
 router.post('/share/:token/request-access', requestPublicEditAccess);
 router.post('/:token/request-access', requestPublicEditAccess);
+
+// Public drop box endpoints
+router.get('/drop/:token/info', getDropBoxPublicInfo);
+router.post('/drop/:token/upload', upload.single('file'), uploadToDropBox);
 
 // Public folder content management (add files and folders to public share folder)
 router.post('/folders/link/:token/upload', upload.single('file'), publicFolderUpload);

@@ -59,6 +59,8 @@ const paths = {
   activity: 'M22 12h-4l-3 9L9 3l-3 9H2',
   sortAsc: 'M3 6h18 M3 12h12 M3 18h6',
   sortDesc: 'M3 6h6 M3 12h12 M3 18h18',
+  sparkles: 'M12 3l1.5 4.5L18 9l-4.5 1.5L12 15l-1.5-4.5L6 9l4.5-1.5z M5 18l.8 2.2L8 21l-2.2.8L5 24l-.8-2.2L2 21l2.2-.8z M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8z',
+  layers: 'M12 2L2 7l10 5 10-5-10-5z M2 17l10 5 10-5 M2 12l10 5 10-5',
 };
 
 export default function Icon({ name, size = 18, strokeWidth = 1.8, className = '' }) {

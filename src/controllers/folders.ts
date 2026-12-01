@@ -9,6 +9,8 @@ import { setPublicLinkOptions, getPublicLinkOptions, deletePublicLinkOptions, cr
 import { getOptionalAuthUser, resolveUniqueFileName } from './files';
 import { recordAccess, getAccessHistoryForFolder } from '../utils/accessHistoryStore';
 import { sanitizeFileName, sanitizeFolderName, checkRateLimit } from '../utils/security';
+import { inspectImagePrivacy, stripImageMetadata } from '../utils/exifStripper';
+import { calculateTtlExpiry } from '../utils/ttlLifecycle';
 
 export const createFolder = async (req: Request, res: Response): Promise<void> => {
   try {
@@ -327,7 +329,15 @@ export const generatePublicLinkFolder = async (req: Request, res: Response): Pro
   try {
     const id = req.params.id as string;
     const userId = (req as any).user.id;
-    const { allowDownload, permission } = req.body || {};
+    const { 
+      allowDownload, 
+      permission, 
+      burnAfterRead, 
+      maxDownloads, 
+      linkExpiresAt, 
+      burnFileOnExpiry, 
+      stripExifOnShare 
+    } = req.body || {};
 
     const folder = await prisma.folder.findUnique({ where: { id } });
     if (!folder || folder.userId !== userId) {
@@ -341,12 +351,26 @@ export const generatePublicLinkFolder = async (req: Request, res: Response): Pro
     }
     const publicLinkToken = Math.random().toString(36).substring(2, 10) + Math.random().toString(36).substring(2, 10);
     const allFolderIds = [id, ...(await getAllSubfolderIds(id))];
+    const expiresDate = linkExpiresAt ? new Date(linkExpiresAt) : null;
+    const maxDl = maxDownloads !== undefined && maxDownloads !== null && maxDownloads !== '' ? Number(maxDownloads) : null;
 
     // Cascading: mark all subfolders and files in this folder public
     const [updated] = await Promise.all([
       prisma.folder.update({
         where: { id },
-        data: { publicLinkToken, isPublic: true },
+        data: { 
+          publicLinkToken, 
+          isPublic: true,
+          burnAfterRead: Boolean(burnAfterRead),
+          maxDownloads: maxDl,
+          downloadCount: 0,
+          linkExpiresAt: expiresDate,
+          burnFileOnExpiry: Boolean(burnFileOnExpiry),
+          isBurned: false,
+          burnedAt: null,
+          burnedReason: null,
+          stripExifOnShare: Boolean(stripExifOnShare),
+        },
       }),
       prisma.folder.updateMany({
         where: { id: { in: allFolderIds } },
@@ -359,8 +383,21 @@ export const generatePublicLinkFolder = async (req: Request, res: Response): Pro
     ]);
 
     const perm: 'VIEW' | 'EDIT' = permission === 'EDIT' ? 'EDIT' : 'VIEW';
-    setPublicLinkOptions(publicLinkToken, { allowDownload, permission: perm });
-    setPublicLinkOptions(id, { allowDownload, permission: perm });
+    const opts = {
+      allowDownload,
+      permission: perm,
+      burnAfterRead: Boolean(burnAfterRead),
+      maxDownloads: maxDl,
+      downloadCount: 0,
+      linkExpiresAt: expiresDate ? expiresDate.toISOString() : null,
+      burnFileOnExpiry: Boolean(burnFileOnExpiry),
+      isBurned: false,
+      burnedAt: null,
+      burnedReason: null,
+      stripExifOnShare: Boolean(stripExifOnShare),
+    };
+    setPublicLinkOptions(publicLinkToken, opts);
+    setPublicLinkOptions(id, opts);
 
     const viewToken = createSignedShareToken(publicLinkToken, 'VIEW');
     const editToken = createSignedShareToken(publicLinkToken, 'EDIT');
@@ -374,6 +411,12 @@ export const generatePublicLinkFolder = async (req: Request, res: Response): Pro
       signedToken,
       viewToken,
       editToken,
+      burnAfterRead: Boolean(burnAfterRead),
+      maxDownloads: maxDl,
+      remainingDownloads: maxDl,
+      linkExpiresAt: expiresDate,
+      burnFileOnExpiry: Boolean(burnFileOnExpiry),
+      stripExifOnShare: Boolean(stripExifOnShare),
     });
   } catch (error) {
     console.error('generatePublicLinkFolder error:', error);
@@ -664,6 +707,17 @@ export const publicFolderUpload = async (req: Request, res: Response): Promise<v
       return;
     }
 
+    // Check Burn-After-Read & Expiration
+    const isFolderExpired = folder.linkExpiresAt ? new Date(folder.linkExpiresAt).getTime() <= Date.now() : false;
+    if (folder.isBurned || isFolderExpired) {
+      res.status(410).json({
+        burned: true,
+        message: 'This shared folder link has burned (self-destructed) and is no longer accessible.',
+        burnedReason: folder.burnedReason || (isFolderExpired ? 'EXPIRED' : 'BURNED'),
+      });
+      return;
+    }
+
     const isOwner = Boolean(authUser && authUser.id === folder.userId);
     const options = getPublicLinkOptions(folder.publicLinkToken || folder.id);
 
@@ -728,22 +782,43 @@ export const publicFolderUpload = async (req: Request, res: Response): Promise<v
     const safeOriginalName = sanitizeFileName(file.originalname);
     const uniqueName = await resolveUniqueFileName(safeOriginalName, targetFolderId, folder.userId);
 
+    let fileBuffer = file.buffer;
+    let fileSize = file.size;
+    let isExifStripped = false;
+    let hasLocationData = false;
+
+    if (file.mimetype.startsWith('image/')) {
+      const report = inspectImagePrivacy(fileBuffer, file.mimetype);
+      hasLocationData = report.hasGps;
+      if (folder.stripExifOnShare && report.isSupportedFormat) {
+        const stripped = stripImageMetadata(fileBuffer, file.mimetype);
+        if (stripped.wasModified) {
+          fileBuffer = stripped.cleanBuffer;
+          fileSize = fileBuffer.length;
+          isExifStripped = true;
+          hasLocationData = false;
+        }
+      }
+    }
+
     const created = await prisma.file.create({
       data: {
         name: uniqueName,
         originalName: safeOriginalName,
         mimeType: file.mimetype,
-        size: file.size,
-        data: file.buffer,
+        size: fileSize,
+        data: fileBuffer,
         userId: folder.userId,
         folderId: targetFolderId,
         isPublic: true,
+        isExifStripped,
+        hasLocationData,
       },
       select: fileMetadataSelect,
     });
 
     // Update parent folder size
-    updateFolderSize(targetFolderId, file.size).catch(console.error);
+    updateFolderSize(targetFolderId, fileSize).catch(console.error);
 
     recordAccess({
       fileId: created.id,
@@ -832,6 +907,17 @@ export const publicFolderCreateFolder = async (req: Request, res: Response): Pro
 
     if (!folder || folder.isTrashed) {
       res.status(404).json({ message: 'Shared folder not found or link is invalid' });
+      return;
+    }
+
+    // Check Burn-After-Read & Expiration
+    const isFolderExpired = folder.linkExpiresAt ? new Date(folder.linkExpiresAt).getTime() <= Date.now() : false;
+    if (folder.isBurned || isFolderExpired) {
+      res.status(410).json({
+        burned: true,
+        message: 'This shared folder link has burned (self-destructed) and is no longer accessible.',
+        burnedReason: folder.burnedReason || (isFolderExpired ? 'EXPIRED' : 'BURNED'),
+      });
       return;
     }
 
@@ -1018,4 +1104,46 @@ export const getFolderActivity = async (req: Request, res: Response): Promise<vo
     res.status(500).json({ message: 'Internal server error' });
   }
 };
+
+export const setFolderTtl = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const id = req.params.id as string;
+    const userId = (req as any).user.id;
+    const { isTemporary, ttlDuration, ttlAction, ttlExpiresAt } = req.body;
+
+    const folder = await prisma.folder.findFirst({
+      where: { id, userId },
+    });
+
+    if (!folder) {
+      res.status(404).json({ message: 'Folder not found' });
+      return;
+    }
+
+    let calculatedExpires: Date | null = null;
+    if (isTemporary) {
+      if (ttlExpiresAt) {
+        calculatedExpires = new Date(ttlExpiresAt);
+      } else if (ttlDuration) {
+        calculatedExpires = calculateTtlExpiry(ttlDuration);
+      }
+    }
+
+    const updated = await prisma.folder.update({
+      where: { id },
+      data: {
+        isTemporary: Boolean(isTemporary),
+        ttlDuration: isTemporary ? (ttlDuration || null) : null,
+        ttlAction: isTemporary ? (ttlAction || 'trash') : 'trash',
+        ttlExpiresAt: isTemporary ? calculatedExpires : null,
+      },
+    });
+
+    res.json(updated);
+  } catch (error) {
+    console.error('setFolderTtl error:', error);
+    res.status(500).json({ message: 'Internal server error' });
+  }
+};
+
 

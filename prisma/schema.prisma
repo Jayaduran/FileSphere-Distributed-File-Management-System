@@ -24,6 +24,7 @@ model User {
   passkeys      PasskeyCredential[]
   sharedFiles   FileShare[] @relation("SharedWithUser")
   filesSharedByMe FileShare[] @relation("SharedByUser")
+  dropBoxes     DropBox[]
 }
 
 model Folder {
@@ -35,11 +36,25 @@ model Folder {
   parent    Folder?  @relation("FolderToFolder", fields: [parentId], references: [id], onDelete: Cascade)
   children  Folder[] @relation("FolderToFolder")
   files     File[]
+  dropBoxes DropBox[]
   isTrashed Boolean  @default(false)
   isStarred Boolean  @default(false)
   isPublic  Boolean  @default(false)
   publicLinkToken String? @unique
   size      Int      @default(0)
+  burnAfterRead Boolean  @default(false)
+  maxDownloads Int?
+  downloadCount Int      @default(0)
+  linkExpiresAt DateTime?
+  burnFileOnExpiry Boolean @default(false)
+  isBurned      Boolean  @default(false)
+  burnedAt      DateTime?
+  burnedReason  String?
+  stripExifOnShare Boolean @default(false)
+  isTemporary   Boolean  @default(false)
+  ttlExpiresAt  DateTime?
+  ttlAction     String?  @default("trash")
+  ttlDuration   String?
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
@@ -63,11 +78,31 @@ model File {
   isPublic     Boolean  @default(false)
   publicLinkToken String? @unique
   lastAccessed DateTime @default(now())
+  contentHash  String?
+  burnAfterRead Boolean  @default(false)
+  maxDownloads  Int?
+  downloadCount Int      @default(0)
+  linkExpiresAt DateTime?
+  burnFileOnExpiry Boolean @default(false)
+  isBurned      Boolean  @default(false)
+  burnedAt      DateTime?
+  burnedReason  String?
+  stripExifOnShare Boolean @default(false)
+  isExifStripped Boolean  @default(false)
+  hasLocationData Boolean?
+  isTemporary   Boolean  @default(false)
+  ttlExpiresAt  DateTime?
+  ttlAction     String?  @default("trash")
+  ttlDuration   String?
+  isDropBoxUpload Boolean @default(false)
+  uploaderName  String?
+  uploaderNote  String?
   shares       FileShare[]
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
 
   @@unique([name, folderId, userId]) // Prevent duplicate file names in the same directory for the same user
+  @@index([userId, contentHash])
 }
 
 model Session {
@@ -113,4 +148,23 @@ model FileShare {
   createdAt  DateTime @default(now())
 
   @@unique([fileId, userId])
+}
+
+model DropBox {
+  id            String   @id @default(uuid())
+  token         String   @unique
+  title         String
+  description   String?
+  folderId      String
+  folder        Folder   @relation(fields: [folderId], references: [id], onDelete: Cascade)
+  userId        String
+  user          User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  isActive      Boolean  @default(true)
+  maxFileSizeMb Int?     @default(2048)
+  maxUploads    Int?
+  uploadCount   Int      @default(0)
+  expiresAt     DateTime?
+  passwordHash  String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
 }

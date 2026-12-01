@@ -19,7 +19,7 @@ const navItems = [
   { to: '/trash', label: 'Trash', icon: 'trash' },
 ];
 
-export default function Sidebar({ onUploadClick, onFolderUploadClick, onNewFolderClick }) {
+export default function Sidebar({ onUploadClick, onFolderUploadClick, onNewFolderClick, onOpenDuplicates, onOpenOrganize }) {
   const navigate = useNavigate();
   const { logout } = useAuth();
   const { storage } = useFiles();
@@ -191,6 +191,72 @@ export default function Sidebar({ onUploadClick, onFolderUploadClick, onNewFolde
                 </div>
                 <span>New folder</span>
               </button>
+
+              <div style={{ height: '1px', background: '#EDE9DE', margin: '4px 6px' }} />
+
+              <button
+                type="button"
+                className="upload-menu-item"
+                onClick={() => {
+                  setDropdownOpen(false);
+                  onOpenOrganize && onOpenOrganize();
+                }}
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '10px',
+                  width: '100%',
+                  padding: '9px 12px',
+                  border: 'none',
+                  background: 'transparent',
+                  borderRadius: '6px',
+                  fontSize: '13.5px',
+                  fontWeight: 500,
+                  color: '#2B2A26',
+                  cursor: 'pointer',
+                  textAlign: 'left',
+                  transition: 'background 0.12s ease'
+                }}
+                onMouseEnter={e => e.currentTarget.style.background = '#F4F1EA'}
+                onMouseLeave={e => e.currentTarget.style.background = 'transparent'}
+              >
+                <div style={{ width: '24px', display: 'flex', justifyContent: 'center', color: '#3F6B4F' }}>
+                  <Icon name="sparkles" size={16} />
+                </div>
+                <span>Auto-organize files…</span>
+              </button>
+
+              <button
+                type="button"
+                className="upload-menu-item"
+                onClick={() => {
+                  setDropdownOpen(false);
+                  onOpenDuplicates && onOpenDuplicates();
+                }}
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '10px',
+                  width: '100%',
+                  padding: '9px 12px',
+                  border: 'none',
+                  background: 'transparent',
+                  borderRadius: '6px',
+                  fontSize: '13.5px',
+                  fontWeight: 500,
+                  color: '#2B2A26',
+                  cursor: 'pointer',
+                  textAlign: 'left',
+                  transition: 'background 0.12s ease'
+                }}
+                onMouseEnter={e => e.currentTarget.style.background = '#F4F1EA'}
+                onMouseLeave={e => e.currentTarget.style.background = 'transparent'}
+              >
+                <div style={{ width: '24px', display: 'flex', justifyContent: 'center', color: '#3F6B4F' }}>
+                  <Icon name="layers" size={16} />
+                </div>
+                <span>Clean duplicate files…</span>
+              </button>
             </div>
           )}
         </div>
@@ -225,6 +291,29 @@ export default function Sidebar({ onUploadClick, onFolderUploadClick, onNewFolde
           </div>
           <button className="btn btn-ghost btn-sm" style={{ width: '100%', padding: '6px', fontSize: '12px', color: '#2563EB', background: '#EFF6FF' }}>
             Upgrade plan
+          </button>
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            onClick={onOpenDuplicates}
+            style={{
+              width: '100%',
+              marginTop: '6px',
+              padding: '6px',
+              fontSize: '11.5px',
+              color: '#3F6B4F',
+              background: '#EBF2ED',
+              border: '1px solid #D5E2D8',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: '6px',
+              cursor: 'pointer',
+              fontWeight: 600,
+            }}
+          >
+            <Icon name="layers" size={13} />
+            <span>Clean duplicate files</span>
           </button>
         </div>
         <NavLink to="/help" className="sidebar-link">

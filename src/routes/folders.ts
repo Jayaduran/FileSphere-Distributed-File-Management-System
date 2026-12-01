@@ -15,6 +15,7 @@ import {
   moveFolder,
   getAllFoldersTree,
   getFolderActivity,
+  setFolderTtl,
 } from '../controllers/folders';
 import { authenticateToken } from '../middleware/auth';
 
@@ -28,6 +29,7 @@ router.get('/tree/all', getAllFoldersTree);
 router.get('/:id', getFolderContents);
 router.patch('/:id/rename', renameFolder);
 router.patch('/:id/move', moveFolder);
+router.patch('/:id/ttl', setFolderTtl);
 router.delete('/:id', deleteFolder);
 router.delete('/:id/permanent', deleteFolderPermanently);
 router.post('/:id/restore', restoreFolder);

@@ -6,6 +6,7 @@ import fileRoutes from './routes/files';
 import advancedRoutes from './routes/advanced';
 import publicRoutes from './routes/public';
 import passkeyRoutes from './routes/passkey';
+import dropboxRoutes from './routes/dropbox';
 import { errorHandler } from './middleware/errorHandler';
 
 const app = express();
@@ -28,6 +29,7 @@ app.use('/api/auth', authRoutes);
 app.use('/api/auth/passkey', passkeyRoutes);
 app.use('/api/folders', folderRoutes);
 app.use('/api/files', fileRoutes);
+app.use('/api/dropbox', dropboxRoutes);
 app.use('/api', advancedRoutes);
 
 app.get('/health', (req, res) => {

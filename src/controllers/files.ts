@@ -16,6 +16,9 @@ import { sanitizeFileName, checkRateLimit } from '../utils/security';
 import { recordAccess, getAccessHistoryForFile } from '../utils/accessHistoryStore';
 import jwt from 'jsonwebtoken';
 import transporter from '../config/mail';
+import { inspectFileSignature, computeBufferHash } from '../utils/fileSignature';
+import { inspectImagePrivacy, stripImageMetadata } from '../utils/exifStripper';
+import { calculateTtlExpiry, runTtlCleanupJob } from '../utils/ttlLifecycle';
 
 export function getOptionalAuthUser(req: Request): { id: string; email?: string; name?: string } | null {
   try {
@@ -97,22 +100,65 @@ export const uploadFile = async (req: Request, res: Response): Promise<void> => 
     // Fast O(1) duplicate name resolution
     const finalName = await resolveUniqueFileName(file.originalname, parsedFolderId, userId);
 
+    const signature = inspectFileSignature(file.buffer, file.mimetype, file.originalname);
+    const verifiedMime = signature.isVerified ? signature.detectedMime : file.mimetype;
+
+    const sanitizeRequested = req.body.sanitize === 'true' || req.query.sanitize === '1' || req.body.stripExif === 'true';
+    let fileBuffer = file.buffer;
+    let fileSize = file.size;
+    let isExifStripped = false;
+    let hasLocationData = false;
+
+    const privacyReport = inspectImagePrivacy(fileBuffer, verifiedMime);
+    hasLocationData = privacyReport.hasGps;
+
+    if (sanitizeRequested && privacyReport.isSupportedFormat) {
+      const stripped = stripImageMetadata(fileBuffer, verifiedMime);
+      if (stripped.wasModified) {
+        fileBuffer = stripped.cleanBuffer;
+        fileSize = fileBuffer.length;
+        isExifStripped = true;
+        hasLocationData = false;
+      }
+    }
+
+    const contentHash = computeBufferHash(fileBuffer);
+
+    const isTemporary = req.body.isTemporary === 'true' || req.body.isTemporary === true;
+    const ttlDuration = req.body.ttlDuration || null;
+    const ttlAction = req.body.ttlAction || 'trash';
+    let ttlExpiresAt: Date | null = null;
+    if (isTemporary) {
+      if (req.body.ttlExpiresAt) {
+        ttlExpiresAt = new Date(req.body.ttlExpiresAt);
+      } else if (ttlDuration) {
+        ttlExpiresAt = calculateTtlExpiry(ttlDuration);
+      }
+    }
+
     const dbFile = await prisma.file.create({
       data: {
         name: finalName,
         originalName: finalName,
-        mimeType: file.mimetype,
-        size: file.size,
-        data: file.buffer,
+        mimeType: verifiedMime,
+        size: fileSize,
+        data: fileBuffer,
+        contentHash,
         folderId: parsedFolderId,
         userId,
+        isExifStripped,
+        hasLocationData,
+        isTemporary,
+        ttlDuration: isTemporary ? ttlDuration : null,
+        ttlAction: isTemporary ? ttlAction : 'trash',
+        ttlExpiresAt,
       },
       select: fileMetadataSelect,
     });
 
     // Run folder size update in background so HTTP response is instant (< 50ms)
     if (parsedFolderId) {
-      updateFolderSize(parsedFolderId, file.size).catch((err) => {
+      updateFolderSize(parsedFolderId, fileSize).catch((err) => {
         console.error('Background folder size update error:', err);
       });
     }
@@ -368,6 +414,15 @@ export const publicDownload = async (req: Request, res: Response): Promise<void>
         mimeType: true,
         size: true,
         data: true,
+        burnAfterRead: true,
+        maxDownloads: true,
+        downloadCount: true,
+        linkExpiresAt: true,
+        burnFileOnExpiry: true,
+        isBurned: true,
+        burnedAt: true,
+        burnedReason: true,
+        stripExifOnShare: true,
       },
     });
 
@@ -376,9 +431,79 @@ export const publicDownload = async (req: Request, res: Response): Promise<void>
       return;
     }
 
+    // Check burn status and expiration
+    const isExpired = file.linkExpiresAt ? new Date(file.linkExpiresAt).getTime() <= Date.now() : false;
+    if (file.isBurned || isExpired) {
+      if (!file.isBurned && isExpired) {
+        await prisma.file.update({
+          where: { id: file.id },
+          data: {
+            isBurned: true,
+            burnedAt: new Date(),
+            burnedReason: 'EXPIRED',
+            publicLinkToken: null,
+            isPublic: false,
+            ...(file.burnFileOnExpiry ? { isTrashed: true, trashedAt: new Date() } : {}),
+          },
+        }).catch(console.error);
+      }
+      res.status(410).json({
+        burned: true,
+        message: 'This link has burned (self-destructed) and is no longer accessible.',
+        burnedReason: file.burnedReason || (isExpired ? 'EXPIRED' : 'BURNED'),
+        burnedAt: file.burnedAt || new Date(),
+      });
+      return;
+    }
+
     if (!file.data) {
       res.status(404).json({ message: 'File data not found in database' });
       return;
+    }
+
+    const isInline = req.query.view === '1' || req.query.inline === 'true';
+
+    // If it's a direct download (not inline preview) and file is burnAfterRead:
+    if (!isInline && file.burnAfterRead) {
+      const maxDl = file.maxDownloads || 1;
+      const updateResult = await prisma.file.updateMany({
+        where: {
+          id: file.id,
+          isBurned: false,
+          downloadCount: { lt: maxDl },
+        },
+        data: {
+          downloadCount: { increment: 1 },
+        },
+      });
+
+      if (updateResult.count === 0) {
+        res.status(410).json({
+          burned: true,
+          message: 'Download quota reached! This single-use link has self-destructed.',
+          burnedReason: 'MAX_DOWNLOADS_REACHED',
+        });
+        return;
+      }
+
+      const refreshed = await prisma.file.findUnique({
+        where: { id: file.id },
+        select: { downloadCount: true, burnFileOnExpiry: true },
+      });
+
+      if (refreshed && refreshed.downloadCount >= maxDl) {
+        await prisma.file.update({
+          where: { id: file.id },
+          data: {
+            isBurned: true,
+            burnedAt: new Date(),
+            burnedReason: 'MAX_DOWNLOADS_REACHED',
+            publicLinkToken: null,
+            isPublic: false,
+            ...(refreshed.burnFileOnExpiry ? { isTrashed: true, trashedAt: new Date() } : {}),
+          },
+        }).catch(console.error);
+      }
     }
 
     prisma.file.update({
@@ -387,13 +512,18 @@ export const publicDownload = async (req: Request, res: Response): Promise<void>
       select: { id: true },
     }).catch(console.error);
 
-    const isInline = req.query.view === '1' || req.query.inline === 'true';
     const disposition = isInline ? 'inline' : 'attachment';
+
+    let sendBuffer = file.data;
+    const shouldStrip = Boolean(file.stripExifOnShare || req.query.sanitize === '1' || req.query.stripExif === '1');
+    if (shouldStrip && file.mimeType?.startsWith('image/')) {
+      sendBuffer = stripImageMetadata(file.data, file.mimeType).cleanBuffer;
+    }
 
     res.setHeader('Content-Disposition', `${disposition}; filename="${encodeURIComponent(file.originalName || file.name)}"`);
     res.setHeader('Content-Type', file.mimeType || 'application/octet-stream');
-    res.setHeader('Content-Length', file.size || file.data.length);
-    res.send(file.data);
+    res.setHeader('Content-Length', sendBuffer.length);
+    res.send(sendBuffer);
   } catch (error) {
     console.error('publicDownload error:', error);
     res.status(500).json({ message: 'Internal server error' });
@@ -422,17 +552,53 @@ export const generatePublicLink = async (req: Request, res: Response): Promise<v
       deletePublicLinkOptions(oldToken);
     }
     const token = Math.random().toString(36).substring(2, 10) + Math.random().toString(36).substring(2, 10);
-    const { allowDownload, permission } = req.body || {};
+    const { 
+      allowDownload, 
+      permission, 
+      burnAfterRead, 
+      maxDownloads, 
+      linkExpiresAt, 
+      burnFileOnExpiry,
+      stripExifOnShare
+    } = req.body || {};
+
+    const expiresDate = linkExpiresAt ? new Date(linkExpiresAt) : null;
+    const maxDl = maxDownloads !== undefined && maxDownloads !== null && maxDownloads !== '' ? Number(maxDownloads) : null;
 
     const updated = await prisma.file.update({
       where: { id },
-      data: { publicLinkToken: token, isPublic: true },
+      data: { 
+        publicLinkToken: token, 
+        isPublic: true,
+        burnAfterRead: Boolean(burnAfterRead),
+        maxDownloads: maxDl,
+        downloadCount: 0,
+        linkExpiresAt: expiresDate,
+        burnFileOnExpiry: Boolean(burnFileOnExpiry),
+        isBurned: false,
+        burnedAt: null,
+        burnedReason: null,
+        stripExifOnShare: Boolean(stripExifOnShare),
+      },
       select: fileMetadataSelect,
     });
 
     const perm: 'VIEW' | 'EDIT' = permission === 'EDIT' ? 'EDIT' : 'VIEW';
-    setPublicLinkOptions(token, { allowDownload, permission: perm });
-    setPublicLinkOptions(id, { allowDownload, permission: perm });
+    const opts = {
+      allowDownload,
+      permission: perm,
+      burnAfterRead: Boolean(burnAfterRead),
+      maxDownloads: maxDl,
+      downloadCount: 0,
+      linkExpiresAt: expiresDate ? expiresDate.toISOString() : null,
+      burnFileOnExpiry: Boolean(burnFileOnExpiry),
+      isBurned: false,
+      burnedAt: null,
+      burnedReason: null,
+      stripExifOnShare: Boolean(stripExifOnShare),
+    };
+    setPublicLinkOptions(token, opts);
+    setPublicLinkOptions(id, opts);
 
     const viewToken = createSignedShareToken(token, 'VIEW');
     const editToken = createSignedShareToken(token, 'EDIT');
@@ -446,6 +612,12 @@ export const generatePublicLink = async (req: Request, res: Response): Promise<v
       signedToken,
       viewToken,
       editToken,
+      burnAfterRead: Boolean(burnAfterRead),
+      maxDownloads: maxDl,
+      remainingDownloads: maxDl,
+      linkExpiresAt: expiresDate,
+      burnFileOnExpiry: Boolean(burnFileOnExpiry),
+      stripExifOnShare: Boolean(stripExifOnShare),
     });
   } catch (error) {
     console.error('generatePublicLink error:', error);
@@ -546,6 +718,17 @@ export const getPublicItemInfo = async (req: Request, res: Response): Promise<vo
           createdAt: true,
           updatedAt: true,
           lastAccessed: true,
+          burnAfterRead: true,
+          maxDownloads: true,
+          downloadCount: true,
+          linkExpiresAt: true,
+          burnFileOnExpiry: true,
+          isBurned: true,
+          burnedAt: true,
+          burnedReason: true,
+          stripExifOnShare: true,
+          isExifStripped: true,
+          hasLocationData: true,
           user: {
             select: { id: true, name: true, email: true },
           },
@@ -597,6 +780,31 @@ export const getPublicItemInfo = async (req: Request, res: Response): Promise<vo
     if (file) {
       if (file.isTrashed) {
         res.status(404).json({ message: 'File is no longer available (it was moved to trash)' });
+        return;
+      }
+
+      // Check Burn-After-Read & Expiration
+      const isExpired = file.linkExpiresAt ? new Date(file.linkExpiresAt).getTime() <= Date.now() : false;
+      if (file.isBurned || isExpired) {
+        if (!file.isBurned && isExpired) {
+          await prisma.file.update({
+            where: { id: file.id },
+            data: {
+              isBurned: true,
+              burnedAt: new Date(),
+              burnedReason: 'EXPIRED',
+              publicLinkToken: null,
+              isPublic: false,
+              ...(file.burnFileOnExpiry ? { isTrashed: true, trashedAt: new Date() } : {}),
+            },
+          }).catch(console.error);
+        }
+        res.status(410).json({
+          burned: true,
+          message: 'This link has burned (self-destructed) and is no longer accessible.',
+          burnedReason: file.burnedReason || (isExpired ? 'EXPIRED' : 'BURNED'),
+          burnedAt: file.burnedAt || new Date(),
+        });
         return;
       }
 
@@ -711,6 +919,14 @@ export const getPublicItemInfo = async (req: Request, res: Response): Promise<vo
           canEdit: hasDirectEditAccess || effectivePermission === 'EDIT',
           isRestricted: !file.isPublic,
           isOwner,
+          burnAfterRead: file.burnAfterRead,
+          maxDownloads: file.maxDownloads,
+          downloadCount: file.downloadCount,
+          remainingDownloads: file.burnAfterRead && file.maxDownloads !== null ? Math.max(0, file.maxDownloads - file.downloadCount) : null,
+          linkExpiresAt: file.linkExpiresAt,
+          stripExifOnShare: file.stripExifOnShare,
+          isExifStripped: file.isExifStripped,
+          hasLocationData: file.hasLocationData,
         },
       });
       return;
@@ -719,6 +935,31 @@ export const getPublicItemInfo = async (req: Request, res: Response): Promise<vo
     if (folder) {
       if (folder.isTrashed) {
         res.status(404).json({ message: 'Folder is no longer available (it was moved to trash)' });
+        return;
+      }
+
+      // Check Burn-After-Read & Expiration for Folder
+      const isFolderExpired = folder.linkExpiresAt ? new Date(folder.linkExpiresAt).getTime() <= Date.now() : false;
+      if (folder.isBurned || isFolderExpired) {
+        if (!folder.isBurned && isFolderExpired) {
+          await prisma.folder.update({
+            where: { id: folder.id },
+            data: {
+              isBurned: true,
+              burnedAt: new Date(),
+              burnedReason: 'EXPIRED',
+              publicLinkToken: null,
+              isPublic: false,
+              ...(folder.burnFileOnExpiry ? { isTrashed: true, trashedAt: new Date() } : {}),
+            },
+          }).catch(console.error);
+        }
+        res.status(410).json({
+          burned: true,
+          message: 'This link has burned (self-destructed) and is no longer accessible.',
+          burnedReason: folder.burnedReason || (isFolderExpired ? 'EXPIRED' : 'BURNED'),
+          burnedAt: folder.burnedAt || new Date(),
+        });
         return;
       }
 
@@ -859,6 +1100,12 @@ export const getPublicItemInfo = async (req: Request, res: Response): Promise<vo
           canEdit: isOwner || effectivePermission === 'EDIT',
           isRestricted: !folder.isPublic,
           isOwner,
+          burnAfterRead: folder.burnAfterRead,
+          maxDownloads: folder.maxDownloads,
+          downloadCount: folder.downloadCount,
+          remainingDownloads: folder.burnAfterRead && folder.maxDownloads !== null ? Math.max(0, folder.maxDownloads - folder.downloadCount) : null,
+          linkExpiresAt: folder.linkExpiresAt,
+          stripExifOnShare: folder.stripExifOnShare,
         },
       });
       return;
@@ -920,6 +1167,30 @@ export const publicTokenDownload = async (req: Request, res: Response): Promise<
         return;
       }
 
+      // Check Burn-After-Read & Expiry
+      const isExpired = file.linkExpiresAt ? new Date(file.linkExpiresAt).getTime() <= Date.now() : false;
+      if (file.isBurned || isExpired) {
+        if (!file.isBurned && isExpired) {
+          await prisma.file.update({
+            where: { id: file.id },
+            data: {
+              isBurned: true,
+              burnedAt: new Date(),
+              burnedReason: 'EXPIRED',
+              publicLinkToken: null,
+              isPublic: false,
+              ...(file.burnFileOnExpiry ? { isTrashed: true, trashedAt: new Date() } : {}),
+            },
+          }).catch(console.error);
+        }
+        res.status(410).json({
+          burned: true,
+          message: 'This download link has burned (self-destructed) and is no longer accessible.',
+          burnedReason: file.burnedReason || 'EXPIRED',
+        });
+        return;
+      }
+
       const isOwner = Boolean(authUser && authUser.id === file.userId);
       const isCollaborator = Boolean(authUser && file.shares.some(s => s.userId === authUser.id));
 
@@ -954,6 +1225,50 @@ export const publicTokenDownload = async (req: Request, res: Response): Promise<
         return;
       }
 
+      // If it's a download (not inline preview) and file is burnAfterRead:
+      if (!isInline && file.burnAfterRead) {
+        const maxDl = file.maxDownloads || 1;
+        // Atomic race-condition safe update: only increment if downloadCount < maxDl
+        const updateResult = await prisma.file.updateMany({
+          where: {
+            id: file.id,
+            isBurned: false,
+            downloadCount: { lt: maxDl },
+          },
+          data: {
+            downloadCount: { increment: 1 },
+          },
+        });
+
+        if (updateResult.count === 0) {
+          res.status(410).json({
+            burned: true,
+            message: 'Download quota reached! This single-use link has self-destructed.',
+            burnedReason: 'MAX_DOWNLOADS_REACHED',
+          });
+          return;
+        }
+
+        const refreshed = await prisma.file.findUnique({
+          where: { id: file.id },
+          select: { downloadCount: true, burnFileOnExpiry: true },
+        });
+
+        if (refreshed && refreshed.downloadCount >= maxDl) {
+          await prisma.file.update({
+            where: { id: file.id },
+            data: {
+              isBurned: true,
+              burnedAt: new Date(),
+              burnedReason: 'MAX_DOWNLOADS_REACHED',
+              publicLinkToken: null,
+              isPublic: false,
+              ...(refreshed.burnFileOnExpiry ? { isTrashed: true, trashedAt: new Date() } : {}),
+            },
+          }).catch(console.error);
+        }
+      }
+
       // Background update last accessed
       prisma.file.update({
         where: { id: file.id },
@@ -973,10 +1288,16 @@ export const publicTokenDownload = async (req: Request, res: Response): Promise<
         userAgent: (req.headers['user-agent'] as string) || '',
       });
 
+      let sendBuffer = file.data;
+      const shouldStrip = Boolean(file.stripExifOnShare || req.query.sanitize === '1' || req.query.stripExif === '1');
+      if (shouldStrip && file.mimeType?.startsWith('image/')) {
+        sendBuffer = stripImageMetadata(file.data, file.mimeType).cleanBuffer;
+      }
+
       res.setHeader('Content-Disposition', `${disposition}; filename="${encodeURIComponent(file.originalName || file.name)}"`);
       res.setHeader('Content-Type', file.mimeType || 'application/octet-stream');
-      res.setHeader('Content-Length', file.size || file.data.length);
-      res.send(file.data);
+      res.setHeader('Content-Length', sendBuffer.length);
+      res.send(sendBuffer);
       return;
     }
 
@@ -998,6 +1319,30 @@ export const publicTokenDownload = async (req: Request, res: Response): Promise<
         return;
       }
 
+      // Check Burn-After-Read & Expiry for folder
+      const isFolderExpired = folder.linkExpiresAt ? new Date(folder.linkExpiresAt).getTime() <= Date.now() : false;
+      if (folder.isBurned || isFolderExpired) {
+        if (!folder.isBurned && isFolderExpired) {
+          await prisma.folder.update({
+            where: { id: folder.id },
+            data: {
+              isBurned: true,
+              burnedAt: new Date(),
+              burnedReason: 'EXPIRED',
+              publicLinkToken: null,
+              isPublic: false,
+              ...(folder.burnFileOnExpiry ? { isTrashed: true, trashedAt: new Date() } : {}),
+            },
+          }).catch(console.error);
+        }
+        res.status(410).json({
+          burned: true,
+          message: 'This folder download link has burned (self-destructed) and is no longer accessible.',
+          burnedReason: folder.burnedReason || 'EXPIRED',
+        });
+        return;
+      }
+
       const isOwner = Boolean(authUser && authUser.id === folder.userId);
       if (!folder.isPublic && !isOwner) {
         res.status(403).json({ message: 'Access denied. This folder is restricted to invited collaborators.', restricted: true });
@@ -1013,6 +1358,49 @@ export const publicTokenDownload = async (req: Request, res: Response): Promise<
       if (!isOwner && folderOptions.allowDownload === false) {
         res.status(403).json({ message: 'Folder downloads are disabled for this public link by the owner.' });
         return;
+      }
+
+      // If folder is burnAfterRead:
+      if (folder.burnAfterRead) {
+        const maxDl = folder.maxDownloads || 1;
+        const updateResult = await prisma.folder.updateMany({
+          where: {
+            id: folder.id,
+            isBurned: false,
+            downloadCount: { lt: maxDl },
+          },
+          data: {
+            downloadCount: { increment: 1 },
+          },
+        });
+
+        if (updateResult.count === 0) {
+          res.status(410).json({
+            burned: true,
+            message: 'Download quota reached! This folder link has self-destructed.',
+            burnedReason: 'MAX_DOWNLOADS_REACHED',
+          });
+          return;
+        }
+
+        const refreshed = await prisma.folder.findUnique({
+          where: { id: folder.id },
+          select: { downloadCount: true, burnFileOnExpiry: true },
+        });
+
+        if (refreshed && refreshed.downloadCount >= maxDl) {
+          await prisma.folder.update({
+            where: { id: folder.id },
+            data: {
+              isBurned: true,
+              burnedAt: new Date(),
+              burnedReason: 'MAX_DOWNLOADS_REACHED',
+              publicLinkToken: null,
+              isPublic: false,
+              ...(refreshed.burnFileOnExpiry ? { isTrashed: true, trashedAt: new Date() } : {}),
+            },
+          }).catch(console.error);
+        }
       }
 
       recordAccess({
@@ -1041,7 +1429,11 @@ export const publicTokenDownload = async (req: Request, res: Response): Promise<
 
         for (const f of files) {
           if (f.data) {
-            archive.append(f.data, { name: path.join(currentPath, f.originalName) });
+            let fileBuffer = f.data;
+            if (folder.stripExifOnShare && f.mimeType?.startsWith('image/')) {
+              fileBuffer = stripImageMetadata(f.data, f.mimeType).cleanBuffer;
+            }
+            archive.append(fileBuffer, { name: path.join(currentPath, f.originalName) });
           }
         }
         for (const sub of subfolders) {
@@ -1148,6 +1540,7 @@ export const updatePublicFileContent = async (req: Request, res: Response): Prom
       const buffer = Buffer.from(content, 'utf-8');
       updateData.data = buffer;
       updateData.size = buffer.length;
+      updateData.contentHash = computeBufferHash(buffer);
     }
 
     const updated = await prisma.file.update({
@@ -1220,15 +1613,41 @@ export const uploadFinish = async (req: Request, res: Response): Promise<void> =
     // Fast O(1) duplicate naming resolution
     const finalName = await resolveUniqueFileName(originalName, parsedFolderId, userId);
 
+    const contentHash = computeBufferHash(fileBuffer);
+    const signature = inspectFileSignature(fileBuffer, mimeType, originalName);
+    const verifiedMime = signature.isVerified ? signature.detectedMime : (mimeType || 'application/octet-stream');
+
+    const privacyReport = inspectImagePrivacy(fileBuffer, verifiedMime);
+    const hasLocationData = privacyReport.hasGps;
+
+    const isTemporary = req.body.isTemporary === 'true' || req.body.isTemporary === true;
+    const ttlDuration = req.body.ttlDuration || null;
+    const ttlAction = req.body.ttlAction || 'trash';
+    let ttlExpiresAt: Date | null = null;
+    if (isTemporary) {
+      if (req.body.ttlExpiresAt) {
+        ttlExpiresAt = new Date(req.body.ttlExpiresAt);
+      } else if (ttlDuration) {
+        ttlExpiresAt = calculateTtlExpiry(ttlDuration);
+      }
+    }
+
     const dbFile = await prisma.file.create({
       data: {
         name: finalName,
         originalName: finalName,
-        mimeType: mimeType || 'application/octet-stream',
+        mimeType: verifiedMime,
         size: Number(size),
         data: fileBuffer,
+        contentHash,
         folderId: parsedFolderId,
         userId,
+        isExifStripped: false,
+        hasLocationData,
+        isTemporary,
+        ttlDuration: isTemporary ? ttlDuration : null,
+        ttlAction: isTemporary ? ttlAction : 'trash',
+        ttlExpiresAt,
       },
       select: fileMetadataSelect,
     });
@@ -1406,6 +1825,7 @@ export const updateFileContent = async (req: Request, res: Response): Promise<vo
       const buffer = Buffer.from(content, 'utf-8');
       updateData.data = buffer;
       updateData.size = buffer.length;
+      updateData.contentHash = computeBufferHash(buffer);
     }
 
     const updated = await prisma.file.update({
@@ -1740,4 +2160,161 @@ export const requestPublicEditAccess = async (req: Request, res: Response): Prom
     res.status(500).json({ message: 'Internal server error' });
   }
 };
+
+export const getFilePrivacyReport = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const id = req.params.id as string;
+    const userId = (req as any).user?.id;
+    if (!userId) {
+      res.status(401).json({ message: 'Authentication required' });
+      return;
+    }
+
+    const file = await prisma.file.findFirst({
+      where: { id, userId, isTrashed: false },
+      select: {
+        id: true,
+        name: true,
+        originalName: true,
+        mimeType: true,
+        size: true,
+        isExifStripped: true,
+        hasLocationData: true,
+        data: true,
+      },
+    });
+
+    if (!file) {
+      res.status(404).json({ message: 'File not found' });
+      return;
+    }
+    if (!file.data) {
+      res.status(404).json({ message: 'File data empty' });
+      return;
+    }
+
+    const report = inspectImagePrivacy(file.data, file.mimeType);
+    res.json({
+      fileId: file.id,
+      fileName: file.originalName || file.name,
+      mimeType: file.mimeType,
+      size: file.size,
+      isExifStripped: file.isExifStripped,
+      ...report,
+    });
+  } catch (error) {
+    console.error('getFilePrivacyReport error:', error);
+    res.status(500).json({ message: 'Failed to inspect file privacy' });
+  }
+};
+
+export const stripFilePrivacy = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const id = req.params.id as string;
+    const userId = (req as any).user?.id;
+    if (!userId) {
+      res.status(401).json({ message: 'Authentication required' });
+      return;
+    }
+
+    const file = await prisma.file.findFirst({
+      where: { id, userId, isTrashed: false },
+    });
+
+    if (!file || !file.data) {
+      res.status(404).json({ message: 'File not found' });
+      return;
+    }
+
+    if (!file.mimeType.startsWith('image/')) {
+      res.status(400).json({ message: 'Privacy stripping is only supported for image files (JPEG, PNG, WebP)' });
+      return;
+    }
+
+    const result = stripImageMetadata(file.data, file.mimeType);
+    if (!result.wasModified) {
+      res.json({
+        message: 'No metadata detected or already stripped.',
+        bytesSaved: 0,
+        file: { id: file.id, isExifStripped: true, hasLocationData: false },
+      });
+      return;
+    }
+
+    const updated = await prisma.file.update({
+      where: { id: file.id },
+      data: {
+        data: result.cleanBuffer,
+        size: result.cleanBuffer.length,
+        isExifStripped: true,
+        hasLocationData: false,
+      },
+      select: fileMetadataSelect,
+    });
+
+    res.json({
+      message: 'Image successfully sanitized! GPS, camera serials, and metadata stripped.',
+      bytesSaved: result.strippedBytes,
+      file: updated,
+    });
+  } catch (error) {
+    console.error('stripFilePrivacy error:', error);
+    res.status(500).json({ message: 'Failed to sanitize file privacy' });
+  }
+};
+
+export const setFileTtl = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const id = req.params.id as string;
+    const userId = (req as any).user.id;
+    const { isTemporary, ttlDuration, ttlAction, ttlExpiresAt } = req.body;
+
+    const file = await prisma.file.findFirst({
+      where: { id, userId },
+      select: { id: true },
+    });
+
+    if (!file) {
+      res.status(404).json({ message: 'File not found' });
+      return;
+    }
+
+    let calculatedExpires: Date | null = null;
+    if (isTemporary) {
+      if (ttlExpiresAt) {
+        calculatedExpires = new Date(ttlExpiresAt);
+      } else if (ttlDuration) {
+        calculatedExpires = calculateTtlExpiry(ttlDuration);
+      }
+    }
+
+    const updated = await prisma.file.update({
+      where: { id },
+      data: {
+        isTemporary: Boolean(isTemporary),
+        ttlDuration: isTemporary ? (ttlDuration || null) : null,
+        ttlAction: isTemporary ? (ttlAction || 'trash') : 'trash',
+        ttlExpiresAt: isTemporary ? calculatedExpires : null,
+      },
+      select: fileMetadataSelect,
+    });
+
+    res.json(updated);
+  } catch (error) {
+    console.error('setFileTtl error:', error);
+    res.status(500).json({ message: 'Internal server error' });
+  }
+};
+
+export const triggerTtlCleanup = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const result = await runTtlCleanupJob();
+    res.json({ message: 'TTL cleanup cycle completed', ...result });
+  } catch (error) {
+    console.error('triggerTtlCleanup error:', error);
+    res.status(500).json({ message: 'Internal server error' });
+  }
+};
+
+
 

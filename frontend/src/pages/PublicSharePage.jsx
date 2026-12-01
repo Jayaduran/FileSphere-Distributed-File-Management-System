@@ -53,6 +53,8 @@ export default function PublicSharePage() {
   const [data, setData] = useState(null);
   const [error, setError] = useState(null);
   const [restrictedInfo, setRestrictedInfo] = useState(null);
+  const [burnedInfo, setBurnedInfo] = useState(null);
+  const [countdownText, setCountdownText] = useState('');
   const [copied, setCopied] = useState(false);
   const [downloading, setDownloading] = useState(false);
   const [manualToken, setManualToken] = useState('');
@@ -111,12 +113,30 @@ export default function PublicSharePage() {
 
     try {
       const res = await api.get(`/public/files/link/${encodeURIComponent(cleanToken)}/info${queryParam}`);
+      if (res.data?.item) {
+        const isExpired = res.data.item.linkExpiresAt ? new Date(res.data.item.linkExpiresAt).getTime() <= Date.now() : false;
+        if (res.data.item.isBurned || isExpired) {
+          setBurnedInfo({
+            burned: true,
+            burnedReason: res.data.item.burnedReason || (isExpired ? 'EXPIRED' : 'BURNED'),
+            message: 'This link has burned (self-destructed) and is no longer accessible.',
+          });
+          setData(null);
+          setRestrictedInfo(null);
+          return;
+        }
+      }
       setData(res.data);
       setActiveSubfolderId(targetSubfolderId);
       setRestrictedInfo(null);
+      setBurnedInfo(null);
     } catch (err) {
       console.error('Fetch public item error:', err);
-      if (err.response?.data?.tampered) {
+      if (err.response?.status === 410 || err.response?.data?.burned) {
+        setBurnedInfo(err.response?.data || { burned: true });
+        setError(null);
+        setRestrictedInfo(null);
+      } else if (err.response?.data?.tampered) {
         setError(err.response?.data?.message || 'Security Alert: Tampered or invalid share link. Unauthorized access attempt blocked.');
         setRestrictedInfo(null);
       } else if (err.response?.status === 403 || err.response?.data?.restricted) {
@@ -134,6 +154,47 @@ export default function PublicSharePage() {
   useEffect(() => {
     fetchItem(null);
   }, [fetchItem]);
+
+  // Live second-by-second countdown ticker for expiring/burn-after-read links
+  useEffect(() => {
+    if (!data?.item?.linkExpiresAt) {
+      setCountdownText('');
+      return;
+    }
+
+    const checkTime = () => {
+      const expiresAt = new Date(data.item.linkExpiresAt).getTime();
+      const diff = expiresAt - Date.now();
+      if (diff <= 0) {
+        // Link expired right now! Instantly remove item card from DOM and show burned screen!
+        setBurnedInfo({
+          burned: true,
+          burnedReason: 'EXPIRED',
+          message: 'This link has reached its expiration time and has self-destructed.',
+        });
+        setData(null);
+        setCountdownText('');
+        return;
+      }
+
+      const totalSec = Math.floor(diff / 1000);
+      const hours = Math.floor(totalSec / 3600);
+      const mins = Math.floor((totalSec % 3600) / 60);
+      const secs = totalSec % 60;
+
+      let str = '';
+      if (hours > 0) {
+        str = `${hours}h ${mins.toString().padStart(2, '0')}m ${secs.toString().padStart(2, '0')}s`;
+      } else {
+        str = `${mins.toString().padStart(2, '0')}m ${secs.toString().padStart(2, '0')}s`;
+      }
+      setCountdownText(str);
+    };
+
+    checkTime();
+    const interval = setInterval(checkTime, 1000);
+    return () => clearInterval(interval);
+  }, [data?.item?.linkExpiresAt]);
 
   const handleTriggerUpload = () => {
     if (!user) {
@@ -274,9 +335,19 @@ export default function PublicSharePage() {
       link.remove();
       window.URL.revokeObjectURL(blobUrl);
       showToast('Download started successfully!');
+      if (data?.item?.burnAfterRead) {
+        showToast('🔥 Single-use download completed! This link has burned.');
+        setTimeout(() => fetchItem(activeSubfolderId), 1500);
+      }
     } catch (err) {
       console.error('Download error:', err);
       let errorMsg = 'Download failed.';
+      if (err.response?.status === 410 || err.response?.data?.burned) {
+        setBurnedInfo(err.response?.data || { burned: true });
+        setData(null);
+        showToast('🔥 This link has burned (self-destructed).');
+        return;
+      }
       if (err.response?.data instanceof Blob) {
         try {
           const text = await err.response.data.text();
@@ -1030,8 +1101,78 @@ export default function PublicSharePage() {
           </div>
         )}
 
-        {/* Success Shared Item Display */}
-        {!loading && data && data.item && (
+        {/* Self-Destructed / Burned Link View */}
+        {!loading && burnedInfo && (
+          <div
+            style={{
+              backgroundColor: '#FFFFFF',
+              borderRadius: '22px',
+              border: '1px solid #FCA5A5',
+              padding: '40px 32px',
+              maxWidth: '540px',
+              width: '100%',
+              textAlign: 'center',
+              boxShadow: '0 10px 25px -5px rgba(239, 68, 68, 0.1)',
+            }}
+          >
+            <div
+              style={{
+                width: '64px',
+                height: '64px',
+                borderRadius: '50%',
+                backgroundColor: '#FEF2F2',
+                color: '#DC2626',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                fontSize: '32px',
+                margin: '0 auto 16px',
+              }}
+            >
+              🔥
+            </div>
+            <h2 style={{ fontSize: '20px', fontWeight: 700, color: '#1F2937', marginBottom: '8px' }}>
+              This Link Has Burned & Self-Destructed
+            </h2>
+            <p style={{ fontSize: '13.5px', color: '#4B5563', lineHeight: '1.5', marginBottom: '16px' }}>
+              This content was protected by a strict <b>Burn-After-Read policy</b>. The download limit or expiration time was reached, and the link has been permanently incinerated.
+            </p>
+            <div
+              style={{
+                display: 'inline-block',
+                background: '#FEF2F2',
+                border: '1px solid #FECACA',
+                padding: '6px 14px',
+                borderRadius: '8px',
+                fontSize: '12px',
+                color: '#991B1B',
+                fontWeight: 600,
+                marginBottom: '24px',
+              }}
+            >
+              Reason: {burnedInfo.burnedReason === 'MAX_DOWNLOADS_REACHED' ? 'Download Limit Reached (Single-Use)' : (burnedInfo.burnedReason || 'Link Expired')}
+            </div>
+            <div>
+              <Link
+                to="/"
+                style={{
+                  padding: '10px 20px',
+                  background: '#3F6B4F',
+                  color: '#FFF',
+                  borderRadius: '10px',
+                  textDecoration: 'none',
+                  fontWeight: 600,
+                  fontSize: '13px',
+                }}
+              >
+                Go to FileSphere Home
+              </Link>
+            </div>
+          </div>
+        )}
+
+        {/* Success Shared Item Display — IMMEDIATELY REMOVED IF EXPIRED OR BURNED */}
+        {!loading && !burnedInfo && data && data.item && (
           <div
             style={{
               backgroundColor: '#FFFFFF',
@@ -1043,6 +1184,49 @@ export default function PublicSharePage() {
               boxShadow: '0 1px 2px rgba(43,42,38,0.04), 0 8px 24px rgba(43,42,38,0.06)',
             }}
           >
+            {/* Burn-After-Read Alert Banner */}
+            {data.item.burnAfterRead && (
+              <div
+                style={{
+                  backgroundColor: '#FEF2F2',
+                  border: '1px solid #F87171',
+                  borderRadius: '12px',
+                  padding: '12px 16px',
+                  marginBottom: '20px',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  flexWrap: 'wrap',
+                  gap: '12px',
+                  color: '#991B1B',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                  <span style={{ fontSize: '22px' }}>🔥</span>
+                  <div>
+                    <div style={{ fontWeight: 700, fontSize: '13px' }}>
+                      Burn-After-Read (Self-Destruct Link)
+                    </div>
+                    <div style={{ fontSize: '11.5px', color: '#B91C1C' }}>
+                      {data.item.remainingDownloads !== null
+                        ? `${data.item.remainingDownloads} download${data.item.remainingDownloads === 1 ? '' : 's'} remaining before this link self-destructs.`
+                        : 'Single-use download: once downloaded, this link is permanently destroyed.'}
+                    </div>
+                  </div>
+                </div>
+                {countdownText ? (
+                  <div style={{ fontSize: '11.5px', fontWeight: 700, color: '#7F1D1D', background: '#FEE2E2', padding: '5px 12px', borderRadius: '8px', border: '1px solid #FECACA', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                    <span>⏳</span>
+                    <span>Self-destructs in: <b>{countdownText}</b></span>
+                  </div>
+                ) : data.item.linkExpiresAt ? (
+                  <div style={{ fontSize: '11.5px', fontWeight: 600, color: '#7F1D1D', background: '#FEE2E2', padding: '4px 10px', borderRadius: '8px' }}>
+                    ⏳ Expires: {new Date(data.item.linkExpiresAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                  </div>
+                ) : null}
+              </div>
+            )}
+
             {/* Header info badge */}
             <div
               style={{
@@ -1092,6 +1276,25 @@ export default function PublicSharePage() {
                   <Icon name={allowsEdit ? 'edit' : 'eye'} size={12} />
                   {allowsEdit ? 'Can Edit' : 'View Only'}
                 </span>
+
+                {data.item.stripExifOnShare && (
+                  <span
+                    style={{
+                      padding: '4px 10px',
+                      borderRadius: '999px',
+                      backgroundColor: '#EFF6FF',
+                      border: '1px solid #93C5FD',
+                      color: '#1E40AF',
+                      fontSize: '11px',
+                      fontWeight: 700,
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '4px',
+                    }}
+                  >
+                    <Icon name="shield" size={12} /> Privacy Stripped (Zero EXIF/GPS)
+                  </span>
+                )}
 
                 {!allowsEdit && (
                   <button

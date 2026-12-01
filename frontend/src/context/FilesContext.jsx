@@ -108,6 +108,13 @@ export function FilesProvider({ children }) {
         shareScope: f.shareScope || (f.sharedBy ? 'with-me' : 'by-me'),
         permission: f.permission || null,
         sharedAt: f.sharedAt || null,
+        burnAfterRead: f.burnAfterRead,
+        maxDownloads: f.maxDownloads,
+        downloadCount: f.downloadCount,
+        linkExpiresAt: f.linkExpiresAt,
+        burnFileOnExpiry: f.burnFileOnExpiry,
+        isBurned: f.isBurned,
+        stripExifOnShare: f.stripExifOnShare,
       }));
 
       const mappedFiles = (data.files || []).map(f => ({
@@ -129,6 +136,15 @@ export function FilesProvider({ children }) {
         shareScope: f.shareScope || (f.sharedBy ? 'with-me' : 'by-me'),
         permission: f.permission || null,
         sharedAt: f.sharedAt || null,
+        hasLocationData: f.hasLocationData,
+        isExifStripped: f.isExifStripped,
+        burnAfterRead: f.burnAfterRead,
+        maxDownloads: f.maxDownloads,
+        downloadCount: f.downloadCount,
+        linkExpiresAt: f.linkExpiresAt,
+        burnFileOnExpiry: f.burnFileOnExpiry,
+        isBurned: f.isBurned,
+        stripExifOnShare: f.stripExifOnShare,
       }));
 
       // Filter out any items permanently deleted this session
@@ -226,6 +242,9 @@ export function FilesProvider({ children }) {
           sharedBy: null,
           permission: null,
           isOptimistic: false,
+          hasLocationData: dbFile.hasLocationData || false,
+          isExifStripped: dbFile.isExifStripped || false,
+          burnAfterRead: dbFile.burnAfterRead || false,
         };
 
         const { type, folderId } = currentView.current;
@@ -790,6 +809,140 @@ export function FilesProvider({ children }) {
     }
   }, []);
 
+  const fetchDuplicates = useCallback(async () => {
+    try {
+      const res = await api.get('/duplicates');
+      return res.data;
+    } catch (err) {
+      console.error('fetchDuplicates error:', err);
+      throw new Error(err.response?.data?.message || err.message);
+    }
+  }, []);
+
+  const cleanupDuplicates = useCallback(async ({ keep = 'oldest', fileIds = null, mode = 'trash' } = {}) => {
+    try {
+      const res = await api.post('/duplicates/cleanup', { keep, fileIds, mode });
+      viewCache.current.clear();
+      fetchFiles(currentView.current, true);
+      fetchStorageStats();
+      return res.data;
+    } catch (err) {
+      console.error('cleanupDuplicates error:', err);
+      throw new Error(err.response?.data?.message || err.message);
+    }
+  }, [fetchFiles, fetchStorageStats]);
+
+  const getOrganizePlan = useCallback(async ({ folderId = 'root', strategy = 'by-type' } = {}) => {
+    try {
+      const res = await api.post('/organize/plan', { folderId, strategy });
+      return res.data;
+    } catch (err) {
+      console.error('getOrganizePlan error:', err);
+      throw new Error(err.response?.data?.message || err.message);
+    }
+  }, []);
+
+  const executeOrganize = useCallback(async ({ folderId = 'root', strategy = 'by-type', fileIds = null } = {}) => {
+    try {
+      const res = await api.post('/organize/execute', { folderId, strategy, fileIds });
+      viewCache.current.clear();
+      fetchFiles(currentView.current, false);
+      fetchStorageStats();
+      return res.data;
+    } catch (err) {
+      console.error('executeOrganize error:', err);
+      throw new Error(err.response?.data?.message || err.message);
+    }
+  }, [fetchFiles, fetchStorageStats]);
+
+  const getFilePrivacyReport = useCallback(async (id) => {
+    try {
+      const res = await api.get(`/files/${id}/privacy-report`);
+      return res.data;
+    } catch (err) {
+      console.error('getFilePrivacyReport error:', err);
+      throw new Error(err.response?.data?.message || err.message);
+    }
+  }, []);
+
+  const stripFilePrivacy = useCallback(async (id) => {
+    try {
+      const res = await api.post(`/files/${id}/strip-privacy`);
+      if (res.data?.file) {
+        setFiles(prev => prev.map(f => f.id === id ? { ...f, isExifStripped: true, hasLocationData: false, size: res.data.file.size } : f));
+      }
+      return res.data;
+    } catch (err) {
+      console.error('stripFilePrivacy error:', err);
+      throw new Error(err.response?.data?.message || err.message);
+    }
+  }, []);
+
+  const setItemTtl = useCallback(async (id, isFolder, ttlData) => {
+    try {
+      // Optimistic update in 0ms
+      setFiles(prev => prev.map(item => {
+        if (item.id === id) {
+          return {
+            ...item,
+            isTemporary: ttlData.isTemporary,
+            ttlDuration: ttlData.ttlDuration,
+            ttlAction: ttlData.ttlAction,
+            ttlExpiresAt: ttlData.ttlExpiresAt,
+          };
+        }
+        return item;
+      }));
+
+      const endpoint = isFolder ? `/folders/${id}/ttl` : `/files/${id}/ttl`;
+      const res = await api.patch(endpoint, ttlData);
+      return res.data;
+    } catch (err) {
+      console.error('setItemTtl error:', err);
+      throw new Error(err.response?.data?.message || err.message);
+    }
+  }, []);
+
+  const createDropBox = useCallback(async (data) => {
+    try {
+      const res = await api.post('/dropbox', data);
+      return res.data;
+    } catch (err) {
+      console.error('createDropBox error:', err);
+      throw new Error(err.response?.data?.message || err.message);
+    }
+  }, []);
+
+  const fetchDropBoxes = useCallback(async () => {
+    try {
+      const res = await api.get('/dropbox');
+      return res.data;
+    } catch (err) {
+      console.error('fetchDropBoxes error:', err);
+      throw new Error(err.response?.data?.message || err.message);
+    }
+  }, []);
+
+  const toggleDropBox = useCallback(async (id) => {
+    try {
+      const res = await api.patch(`/dropbox/${id}/toggle`);
+      return res.data;
+    } catch (err) {
+      console.error('toggleDropBox error:', err);
+      throw new Error(err.response?.data?.message || err.message);
+    }
+  }, []);
+
+  const deleteDropBox = useCallback(async (id) => {
+    try {
+      const res = await api.delete(`/dropbox/${id}`);
+      return res.data;
+    } catch (err) {
+      console.error('deleteDropBox error:', err);
+      throw new Error(err.response?.data?.message || err.message);
+    }
+  }, []);
+
   const value = {
     files,
     storage,
@@ -827,6 +980,17 @@ export function FilesProvider({ children }) {
     revokeItemShare,
     updateSharePermission,
     updateFileContent,
+    fetchDuplicates,
+    cleanupDuplicates,
+    getOrganizePlan,
+    executeOrganize,
+    getFilePrivacyReport,
+    stripFilePrivacy,
+    setItemTtl,
+    createDropBox,
+    fetchDropBoxes,
+    toggleDropBox,
+    deleteDropBox,
   };
 
   return <FilesContext.Provider value={value}>{children}</FilesContext.Provider>;

@@ -6,6 +6,8 @@ import Icon from '../components/Icon';
 import { useFiles } from '../context/useFiles';
 import api from '../services/api';
 import PreviewModal from '../components/PreviewModal';
+import DuplicatesModal from '../components/DuplicatesModal';
+import SmartOrganizeModal from '../components/SmartOrganizeModal';
 import { useLocation } from 'react-router-dom';
 
 function formatBytes(bytes) {
@@ -463,6 +465,69 @@ function ManageAccessModal({
   const [publicPermission, setPublicPermission] = useState('VIEW');
   const [updatingLink, setUpdatingLink] = useState(false);
 
+  // Standout Feature 1: Burn-After-Read (Self-Destructing) state
+  const [burnAfterRead, setBurnAfterRead] = useState(Boolean(item.burnAfterRead));
+  const [downloadMode, setDownloadMode] = useState(() => {
+    if (!item.maxDownloads) return '1';
+    if ([1, 3, 5, 10].includes(item.maxDownloads)) return String(item.maxDownloads);
+    return 'custom';
+  });
+  const [maxDownloads, setMaxDownloads] = useState(item.maxDownloads || 1);
+  const [customDownloadInput, setCustomDownloadInput] = useState(() => {
+    return (item.maxDownloads && ![1, 3, 5, 10].includes(item.maxDownloads)) ? String(item.maxDownloads) : '2';
+  });
+  const [expiryOption, setExpiryOption] = useState('none');
+  const [customExpiryHours, setCustomExpiryHours] = useState('2');
+  const [burnFileOnExpiry, setBurnFileOnExpiry] = useState(Boolean(item.burnFileOnExpiry));
+
+  // Standout Feature 2: EXIF & Privacy Stripper state
+  const [stripExifOnShare, setStripExifOnShare] = useState(Boolean(item.stripExifOnShare ?? true));
+
+  const calculateExpiresAt = (option, customHours) => {
+    if (!option || option === 'none') return null;
+    const now = Date.now();
+    if (option === '15m') return new Date(now + 15 * 60 * 1000).toISOString();
+    if (option === '1h') return new Date(now + 60 * 60 * 1000).toISOString();
+    if (option === '24h') return new Date(now + 24 * 60 * 60 * 1000).toISOString();
+    if (option === '7d') return new Date(now + 7 * 24 * 60 * 60 * 1000).toISOString();
+    if (option === 'custom') {
+      const h = Math.max(0.1, Number(customHours) || 1);
+      return new Date(now + h * 60 * 60 * 1000).toISOString();
+    }
+    return null;
+  };
+
+  const buildPublicOptions = (overrides = {}) => {
+    const activeBurn = overrides.burnAfterRead !== undefined ? overrides.burnAfterRead : burnAfterRead;
+    const activeMode = overrides.downloadMode !== undefined ? overrides.downloadMode : downloadMode;
+    const activeCustomDl = overrides.customDownloadInput !== undefined ? overrides.customDownloadInput : customDownloadInput;
+    const activeExpiry = overrides.expiryOption !== undefined ? overrides.expiryOption : expiryOption;
+    const activeCustomHours = overrides.customExpiryHours !== undefined ? overrides.customExpiryHours : customExpiryHours;
+    const activeBurnFile = overrides.burnFileOnExpiry !== undefined ? overrides.burnFileOnExpiry : burnFileOnExpiry;
+    const activeStrip = overrides.stripExifOnShare !== undefined ? overrides.stripExifOnShare : stripExifOnShare;
+    const activePerm = overrides.permission !== undefined ? overrides.permission : publicPermission;
+
+    let dlNumber = null;
+    if (activeBurn) {
+      if (overrides.maxDownloads !== undefined) {
+        dlNumber = Number(overrides.maxDownloads);
+      } else if (activeMode === 'custom') {
+        dlNumber = Math.max(1, Number(activeCustomDl) || 1);
+      } else {
+        dlNumber = Number(activeMode) || 1;
+      }
+    }
+
+    return {
+      permission: activePerm,
+      burnAfterRead: Boolean(activeBurn),
+      maxDownloads: dlNumber,
+      linkExpiresAt: calculateExpiresAt(activeExpiry, activeCustomHours),
+      burnFileOnExpiry: Boolean(activeBurnFile),
+      stripExifOnShare: Boolean(activeStrip),
+    };
+  };
+
   const loadData = useCallback(async () => {
     try {
       setLoading(true);
@@ -479,6 +544,10 @@ function ManageAccessModal({
       if (res.permission) {
         setPublicPermission(res.permission);
       }
+      if (res.burnAfterRead !== undefined) setBurnAfterRead(Boolean(res.burnAfterRead));
+      if (res.maxDownloads !== undefined && res.maxDownloads !== null) setMaxDownloads(res.maxDownloads);
+      if (res.burnFileOnExpiry !== undefined) setBurnFileOnExpiry(Boolean(res.burnFileOnExpiry));
+      if (res.stripExifOnShare !== undefined) setStripExifOnShare(Boolean(res.stripExifOnShare));
     } catch (e) {
       console.error('loadData error:', e);
     } finally {
@@ -530,48 +599,58 @@ function ManageAccessModal({
     }
   };
 
-  // Toggle General / Public Link
+  // Instant 0ms Optimistic Toggle for Restricted ⟷ Anyone with link
   const handleTogglePublic = async (nextPublic) => {
-    setUpdatingLink(true);
+    if (isPublic === nextPublic) return;
+
+    const prevPublic = isPublic;
+    const prevToken = publicToken;
+    const prevView = viewToken;
+    const prevEdit = editToken;
+
+    // 1. INSTANT 0ms visual flip: pill moves immediately with zero lag
+    setIsPublic(nextPublic);
+    if (!nextPublic) {
+      setActionStatus('Public access disabled. Item is now private.');
+    } else {
+      setActionStatus('Public access link enabled!');
+    }
+
     try {
       if (nextPublic) {
-        const res = await onGeneratePublicLink(item.id, isFolder, {
-          permission: publicPermission,
-        });
-        setIsPublic(true);
+        const opts = buildPublicOptions({ permission: publicPermission });
+        const res = await onGeneratePublicLink(item.id, isFolder, opts);
         if (res.publicLinkToken) setPublicToken(res.publicLinkToken);
         if (res.viewToken) setViewToken(res.viewToken);
         if (res.editToken) setEditToken(res.editToken);
-        setActionStatus('Public access link enabled!');
       } else {
         await onRevokePublicLink(item.id, isFolder);
-        setIsPublic(false);
         setPublicToken(null);
         setViewToken(null);
         setEditToken(null);
-        setActionStatus('Public access disabled. Item is now private.');
       }
-      await loadData();
-      setTimeout(() => setActionStatus(''), 3000);
+      setTimeout(() => setActionStatus(''), 2000);
     } catch (err) {
+      // Revert if network failed
+      setIsPublic(prevPublic);
+      setPublicToken(prevToken);
+      setViewToken(prevView);
+      setEditToken(prevEdit);
       setActionStatus(`Error: ${err.message}`);
-    } finally {
-      setUpdatingLink(false);
     }
   };
 
-  const handleUpdatePublicSettings = async (nextPerm) => {
+  const handleUpdatePublicSettings = async (nextPerm, extraOverrides = {}) => {
     setPublicPermission(nextPerm);
     if (onGeneratePublicLink) {
       try {
-        const res = await onGeneratePublicLink(item.id, isFolder, {
-          permission: nextPerm,
-        });
+        const opts = buildPublicOptions({ permission: nextPerm, ...extraOverrides });
+        const res = await onGeneratePublicLink(item.id, isFolder, opts);
         setIsPublic(true);
         if (res.publicLinkToken) setPublicToken(res.publicLinkToken);
         if (res.viewToken) setViewToken(res.viewToken);
         if (res.editToken) setEditToken(res.editToken);
-        setActionStatus(`Access mode updated to ${nextPerm === 'EDIT' ? 'Can Edit' : 'View Only'}!`);
+        setActionStatus(`Settings saved! Link updated.`);
         setTimeout(() => setActionStatus(''), 2500);
       } catch (e) {
         console.error(e);
@@ -588,9 +667,8 @@ function ManageAccessModal({
     try {
       let currentToken = publicPermission === 'EDIT' ? (editToken || publicToken) : (viewToken || publicToken);
       if (!isPublic || !currentToken) {
-        const res = await onGeneratePublicLink(item.id, isFolder, {
-          permission: publicPermission || 'VIEW',
-        });
+        const opts = buildPublicOptions();
+        const res = await onGeneratePublicLink(item.id, isFolder, opts);
         setIsPublic(true);
         if (res.publicLinkToken) setPublicToken(res.publicLinkToken);
         if (res.viewToken) setViewToken(res.viewToken);
@@ -741,7 +819,6 @@ function ManageAccessModal({
               <div className="slide-toggle-pill">
                 <button
                   type="button"
-                  disabled={updatingLink}
                   className={`slide-toggle-option ${!isPublic ? 'active' : ''}`}
                   onClick={() => handleTogglePublic(false)}
                 >
@@ -749,7 +826,6 @@ function ManageAccessModal({
                 </button>
                 <button
                   type="button"
-                  disabled={updatingLink}
                   className={`slide-toggle-option ${isPublic ? 'active' : ''}`}
                   onClick={() => handleTogglePublic(true)}
                 >
@@ -768,6 +844,233 @@ function ManageAccessModal({
                     <SlidePermissionSwitch
                       value={publicPermission}
                       onChange={perm => handleUpdatePublicSettings(perm)}
+                    />
+                  </div>
+
+                  {/* Standout Feature 1: Burn-After-Read (Self-Destruct) */}
+                  <div style={{ marginTop: '4px', padding: '12px', background: '#FFFFFF', borderRadius: '8px', border: burnAfterRead ? '1px solid #FCA5A5' : '1px solid #EDE9DE' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                        <span style={{ fontSize: '16px' }}>🔥</span>
+                        <div>
+                          <div style={{ fontSize: '12.5px', fontWeight: 600, color: '#2B2A26' }}>
+                            Burn-After-Read Link
+                          </div>
+                          <div style={{ fontSize: '11px', color: '#5C5A52' }}>
+                            Automatically self-destructs after download limit or expiration
+                          </div>
+                        </div>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={burnAfterRead}
+                        onChange={e => {
+                          const val = e.target.checked;
+                          setBurnAfterRead(val);
+                          handleUpdatePublicSettings(publicPermission, { burnAfterRead: val });
+                        }}
+                        style={{ cursor: 'pointer', width: '16px', height: '16px', accentColor: '#DC2626' }}
+                      />
+                    </div>
+
+                    {burnAfterRead && (
+                      <div style={{ marginTop: '10px', paddingTop: '10px', borderTop: '1px dashed #EDE9DE', display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                        {/* Allowed Downloads Segmented & Custom UI */}
+                        <div>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
+                            <span style={{ fontSize: '12px', fontWeight: 600, color: '#2B2A26' }}>
+                              Allowed Downloads:
+                            </span>
+                            <span style={{ fontSize: '11px', color: '#991B1B', fontWeight: 600 }}>
+                              {downloadMode === '1' ? 'Single-Use Download' : `${downloadMode === 'custom' ? (customDownloadInput || 1) : downloadMode} Downloads Total`}
+                            </span>
+                          </div>
+
+                          <div style={{ display: 'flex', gap: '5px', flexWrap: 'wrap' }}>
+                            {[
+                              { label: '1 (Single-Use)', val: '1' },
+                              { label: '3', val: '3' },
+                              { label: '5', val: '5' },
+                              { label: '10', val: '10' },
+                              { label: 'Custom…', val: 'custom' },
+                            ].map(opt => {
+                              const active = downloadMode === opt.val;
+                              return (
+                                <button
+                                  key={opt.val}
+                                  type="button"
+                                  onClick={() => {
+                                    setDownloadMode(opt.val);
+                                    const dl = opt.val === 'custom' ? Number(customDownloadInput) || 2 : Number(opt.val);
+                                    setMaxDownloads(dl);
+                                    handleUpdatePublicSettings(publicPermission, { downloadMode: opt.val, maxDownloads: dl });
+                                  }}
+                                  style={{
+                                    padding: '5px 10px',
+                                    borderRadius: '6px',
+                                    fontSize: '11.5px',
+                                    fontWeight: 600,
+                                    cursor: 'pointer',
+                                    border: active ? '1px solid #DC2626' : '1px solid #DEDACD',
+                                    background: active ? '#FEF2F2' : '#FFFFFF',
+                                    color: active ? '#991B1B' : '#5C5A52',
+                                    boxShadow: active ? '0 1px 3px rgba(220, 38, 38, 0.15)' : 'none',
+                                    transition: 'all 0.15s ease',
+                                  }}
+                                >
+                                  {opt.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+
+                          {downloadMode === 'custom' && (
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginTop: '8px', background: '#FBF9F5', padding: '6px 10px', borderRadius: '6px', border: '1px solid #DEDACD' }}>
+                              <span style={{ fontSize: '12px', color: '#5C5A52' }}>Download Limit:</span>
+                              <input
+                                type="number"
+                                min="1"
+                                max="100000"
+                                value={customDownloadInput}
+                                onChange={e => {
+                                  const val = e.target.value;
+                                  setCustomDownloadInput(val);
+                                  const num = Math.max(1, Number(val) || 1);
+                                  setMaxDownloads(num);
+                                  handleUpdatePublicSettings(publicPermission, { downloadMode: 'custom', customDownloadInput: val, maxDownloads: num });
+                                }}
+                                style={{
+                                  width: '75px',
+                                  padding: '4px 8px',
+                                  borderRadius: '6px',
+                                  border: '1px solid #DEDACD',
+                                  fontSize: '12.5px',
+                                  fontWeight: 600,
+                                  background: '#FFFFFF',
+                                  outline: 'none',
+                                }}
+                              />
+                              <span style={{ fontSize: '11px', color: '#8C897E' }}>times before link burns</span>
+                            </div>
+                          )}
+                        </div>
+
+                        {/* Link Expiration Styled Selector */}
+                        <div>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
+                            <span style={{ fontSize: '12px', fontWeight: 600, color: '#2B2A26' }}>
+                              Link Expiration:
+                            </span>
+                            <span style={{ fontSize: '11px', color: expiryOption === 'none' ? '#5C5A52' : '#991B1B', fontWeight: 600 }}>
+                              {expiryOption === 'none' ? 'No Expiry Timer' : 'Countdown Active'}
+                            </span>
+                          </div>
+
+                          <div style={{ position: 'relative' }}>
+                            <select
+                              value={expiryOption}
+                              onChange={e => {
+                                const exp = e.target.value;
+                                setExpiryOption(exp);
+                                handleUpdatePublicSettings(publicPermission, { expiryOption: exp });
+                              }}
+                              style={{
+                                width: '100%',
+                                padding: '8px 12px',
+                                paddingRight: '28px',
+                                borderRadius: '8px',
+                                border: '1px solid #DEDACD',
+                                fontSize: '12.5px',
+                                fontWeight: 500,
+                                background: '#FFFFFF',
+                                color: '#2B2A26',
+                                cursor: 'pointer',
+                                outline: 'none',
+                                appearance: 'none',
+                                WebkitAppearance: 'none',
+                                boxShadow: '0 1px 2px rgba(0,0,0,0.04)',
+                              }}
+                            >
+                              <option value="none">⏱️ No time limit (Valid until download quota is met)</option>
+                              <option value="15m">⏳ 15 minutes</option>
+                              <option value="1h">⏳ 1 hour</option>
+                              <option value="24h">⏳ 24 hours (1 day)</option>
+                              <option value="7d">⏳ 7 days (1 week)</option>
+                              <option value="custom">⏳ Custom duration in hours…</option>
+                            </select>
+                            <div style={{ position: 'absolute', right: '12px', top: '50%', transform: 'translateY(-50%)', pointerEvents: 'none', color: '#8C897E', fontSize: '10px' }}>
+                              ▼
+                            </div>
+                          </div>
+
+                          {expiryOption === 'custom' && (
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginTop: '8px', background: '#FBF9F5', padding: '6px 10px', borderRadius: '6px', border: '1px solid #DEDACD' }}>
+                              <span style={{ fontSize: '12px', color: '#5C5A52' }}>Expire after:</span>
+                              <input
+                                type="number"
+                                min="1"
+                                max="8760"
+                                value={customExpiryHours}
+                                onChange={e => {
+                                  const val = e.target.value;
+                                  setCustomExpiryHours(val);
+                                  handleUpdatePublicSettings(publicPermission, { expiryOption: 'custom', customExpiryHours: val });
+                                }}
+                                style={{
+                                  width: '70px',
+                                  padding: '4px 8px',
+                                  borderRadius: '6px',
+                                  border: '1px solid #DEDACD',
+                                  fontSize: '12.5px',
+                                  fontWeight: 600,
+                                  background: '#FFFFFF',
+                                  outline: 'none',
+                                }}
+                              />
+                              <span style={{ fontSize: '11px', color: '#8C897E' }}>hours from now</span>
+                            </div>
+                          )}
+                        </div>
+
+                        <label style={{ display: 'flex', alignItems: 'center', gap: '7px', fontSize: '12px', color: '#7F1D1D', cursor: 'pointer', marginTop: '2px', background: '#FEF2F2', padding: '6px 10px', borderRadius: '6px', border: '1px solid #FEE2E2' }}>
+                          <input
+                            type="checkbox"
+                            checked={burnFileOnExpiry}
+                            onChange={e => {
+                              const checked = e.target.checked;
+                              setBurnFileOnExpiry(checked);
+                              handleUpdatePublicSettings(publicPermission, { burnFileOnExpiry: checked });
+                            }}
+                            style={{ accentColor: '#DC2626', width: '15px', height: '15px' }}
+                          />
+                          <span style={{ fontWeight: 600 }}>Also permanently delete file from my drive once burned</span>
+                        </label>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Standout Feature 2: Privacy Shield (Zero-Knowledge EXIF & GPS Stripper) */}
+                  <div style={{ padding: '10px 12px', background: '#FFFFFF', borderRadius: '8px', border: '1px solid #EDE9DE', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                      <span style={{ fontSize: '16px' }}>🛡️</span>
+                      <div>
+                        <div style={{ fontSize: '12.5px', fontWeight: 600, color: '#2B2A26' }}>
+                          Privacy Shield (Strip EXIF & GPS)
+                        </div>
+                        <div style={{ fontSize: '11px', color: '#5C5A52' }}>
+                          Remove GPS location, camera serials & device fingerprints on share
+                        </div>
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={stripExifOnShare}
+                      onChange={e => {
+                        const val = e.target.checked;
+                        setStripExifOnShare(val);
+                        handleUpdatePublicSettings(publicPermission, { stripExifOnShare: val });
+                      }}
+                      style={{ cursor: 'pointer', width: '16px', height: '16px', accentColor: '#3F6B4F' }}
                     />
                   </div>
 
@@ -810,6 +1113,181 @@ function ManageAccessModal({
             style={{ padding: '7px 16px', borderRadius: '6px', background: '#ECE7DC', border: '1px solid #DEDACD', color: '#2B2A26', fontSize: '12px', fontWeight: 600, cursor: 'pointer' }}
           >
             Done
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function PrivacyShieldModal({ item, onClose, getFilePrivacyReport, stripFilePrivacy, showToast }) {
+  const [loading, setLoading] = useState(true);
+  const [report, setReport] = useState(null);
+  const [stripping, setStripping] = useState(false);
+
+  useEffect(() => {
+    let mounted = true;
+    (async () => {
+      try {
+        setLoading(true);
+        const data = await getFilePrivacyReport(item.id);
+        if (mounted) setReport(data);
+      } catch (err) {
+        console.error('Privacy report fetch error:', err);
+      } finally {
+        if (mounted) setLoading(false);
+      }
+    })();
+    return () => { mounted = false; };
+  }, [item.id, getFilePrivacyReport]);
+
+  const handleStrip = async () => {
+    try {
+      setStripping(true);
+      const res = await stripFilePrivacy(item.id);
+      showToast(res.message || 'Image sanitized! All GPS and metadata stripped.');
+      const updated = await getFilePrivacyReport(item.id);
+      setReport(updated);
+    } catch (err) {
+      console.error('Strip privacy error:', err);
+      showToast('Failed to sanitize image: ' + err.message);
+    } finally {
+      setStripping(false);
+    }
+  };
+
+  return (
+    <div className="modal-overlay" onClick={onClose}>
+      <div className="modal-card" onClick={e => e.stopPropagation()} style={{ maxWidth: '520px', padding: 0, borderRadius: '16px', overflow: 'hidden' }}>
+        <div style={{ padding: '16px 20px', borderBottom: '1px solid #DEDACD', display: 'flex', alignItems: 'center', justifyContent: 'space-between', background: '#FFFFFF' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+            <span style={{ fontSize: '18px' }}>🛡️</span>
+            <div>
+              <h3 style={{ margin: 0, fontSize: '16px', fontWeight: 600, color: '#2B2A26' }}>
+                Privacy Shield & Metadata Stripper
+              </h3>
+              <div style={{ fontSize: '11px', color: '#5C5A52' }}>
+                Zero-knowledge binary inspection & EXIF/GPS sanitization
+              </div>
+            </div>
+          </div>
+          <button className="modal-close" onClick={onClose}>✕</button>
+        </div>
+
+        <div style={{ padding: '20px' }}>
+          <div style={{ fontSize: '13px', fontWeight: 600, color: '#2B2A26', marginBottom: '4px' }}>
+            {item.name}
+          </div>
+          <div style={{ fontSize: '12px', color: '#5C5A52', marginBottom: '16px' }}>
+            {formatBytes(item.size)} • {item.mimeType || 'Image file'}
+          </div>
+
+          {loading ? (
+            <div style={{ textAlign: 'center', padding: '30px', color: '#5C5A52', fontSize: '13px' }}>
+              Inspecting binary EXIF & GPS markers...
+            </div>
+          ) : report ? (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+              {/* GPS Status Banner */}
+              <div style={{
+                padding: '14px',
+                borderRadius: '10px',
+                border: report.hasGps ? '1px solid #FCA5A5' : '1px solid #A7F3D0',
+                backgroundColor: report.hasGps ? '#FEF2F2' : '#F0FDF4',
+                display: 'flex',
+                alignItems: 'center',
+                gap: '12px',
+              }}>
+                <span style={{ fontSize: '24px' }}>{report.hasGps ? '📍' : '🛡️'}</span>
+                <div>
+                  <div style={{ fontWeight: 700, fontSize: '13.5px', color: report.hasGps ? '#991B1B' : '#065F46' }}>
+                    {report.hasGps ? 'Sensitive Location Data (GPS Coordinates) Found!' : 'No GPS Coordinates Detected'}
+                  </div>
+                  <div style={{ fontSize: '12px', color: report.hasGps ? '#B91C1C' : '#047857' }}>
+                    {report.hasGps
+                      ? 'This photo contains exact latitude/longitude where it was taken.'
+                      : (report.isExifStripped ? 'This image is completely sanitized.' : 'No geocoordinates detected in file headers.')}
+                  </div>
+                </div>
+              </div>
+
+              {/* Detailed Findings Table */}
+              <div style={{ background: '#FBF9F5', borderRadius: '10px', border: '1px solid #DEDACD', padding: '12px 16px' }}>
+                <div style={{ fontSize: '12px', fontWeight: 700, color: '#5C5A52', textTransform: 'uppercase', marginBottom: '10px' }}>
+                  Binary Inspection Findings
+                </div>
+                <div style={{ display: 'grid', gridTemplateColumns: '130px 1fr', gap: '8px', fontSize: '12.5px' }}>
+                  <div style={{ color: '#5C5A52' }}>File Format:</div>
+                  <div style={{ fontWeight: 600, color: '#2B2A26' }}>{(report.detectedFormat || 'Unknown').toUpperCase()}</div>
+
+                  <div style={{ color: '#5C5A52' }}>Device / Camera:</div>
+                  <div style={{ fontWeight: 600, color: '#2B2A26' }}>
+                    {report.deviceMake || report.deviceModel ? `${report.deviceMake || ''} ${report.deviceModel || ''}`.trim() : 'Not identified'}
+                  </div>
+
+                  <div style={{ color: '#5C5A52' }}>Software / Editor:</div>
+                  <div style={{ fontWeight: 600, color: '#2B2A26' }}>{report.software || 'None'}</div>
+
+                  <div style={{ color: '#5C5A52' }}>Capture Date:</div>
+                  <div style={{ fontWeight: 600, color: '#2B2A26' }}>{report.dateTaken || 'None recorded'}</div>
+
+                  <div style={{ color: '#5C5A52' }}>Metadata Overhead:</div>
+                  <div style={{ fontWeight: 600, color: '#2B2A26' }}>
+                    {report.metadataBytesEstimate ? `~${formatBytes(report.metadataBytesEstimate)}` : '0 B'}
+                  </div>
+                </div>
+              </div>
+
+              {/* Strip Action Button */}
+              {report.hasPrivacyRisks || report.hasGps || report.metadataBytesEstimate > 0 ? (
+                <div style={{ marginTop: '6px' }}>
+                  <button
+                    type="button"
+                    disabled={stripping}
+                    onClick={handleStrip}
+                    style={{
+                      width: '100%',
+                      padding: '11px',
+                      borderRadius: '8px',
+                      background: '#3F6B4F',
+                      color: '#FFFFFF',
+                      border: 'none',
+                      fontWeight: 700,
+                      fontSize: '13.5px',
+                      cursor: 'pointer',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: '8px',
+                      boxShadow: '0 2px 6px rgba(63, 107, 79, 0.25)',
+                    }}
+                  >
+                    <Icon name="shield" size={16} />
+                    {stripping ? 'Sanitizing Image...' : 'Strip GPS & All Metadata Now (1-Click)'}
+                  </button>
+                  <div style={{ fontSize: '11px', color: '#5C5A52', textAlign: 'center', marginTop: '6px' }}>
+                    Lossless binary sanitization: picture pixels are preserved identically without re-encoding loss.
+                  </div>
+                </div>
+              ) : (
+                <div style={{ textAlign: 'center', padding: '10px', color: '#065F46', background: '#DCE8DF', borderRadius: '8px', fontSize: '12.5px', fontWeight: 600 }}>
+                  ✓ This image has clean metadata headers. Zero privacy risks identified!
+                </div>
+              )}
+            </div>
+          ) : (
+            <div style={{ textAlign: 'center', padding: '20px', color: '#DC2626' }}>
+              Could not inspect this image.
+            </div>
+          )}
+        </div>
+
+        <div style={{ padding: '12px 20px', borderTop: '1px solid #DEDACD', background: '#F4F1EA', display: 'flex', justifyContent: 'flex-end' }}>
+          <button
+            onClick={onClose}
+            style={{ padding: '7px 16px', borderRadius: '6px', background: '#ECE7DC', border: '1px solid #DEDACD', color: '#2B2A26', fontSize: '12px', fontWeight: 600, cursor: 'pointer' }}
+          >
+            Close
           </button>
         </div>
       </div>
@@ -891,6 +1369,697 @@ function OrganizeModal({ item, currentColor, currentTag, onClose, onSave }) {
     </div>
   );
 }
+
+// ── Helpers: Auto-Expiry (TTL) and Blind Drop Badges ─────────────────────────
+function formatTtlBadge(item) {
+  if (!item.isTemporary) return null;
+  if (!item.ttlExpiresAt) return { label: '⏳ Auto-Expiry', tooltip: 'Scheduled for automatic cleanup' };
+  const diff = new Date(item.ttlExpiresAt).getTime() - Date.now();
+  const actionText = item.ttlAction === 'purge' ? 'Permanent Purge' : 'Move to Trash';
+  const expiresFormatted = new Date(item.ttlExpiresAt).toLocaleDateString();
+  if (diff <= 0) {
+    return {
+      label: '⏳ Expired',
+      color: '#DC2626',
+      bg: '#FEE2E2',
+      tooltip: `Expired! Pending ${actionText}`,
+    };
+  }
+  const hours = Math.round(diff / (1000 * 60 * 60));
+  if (hours < 24) {
+    return {
+      label: `⏳ ${hours}h left`,
+      color: '#B45309',
+      bg: '#FEF3C7',
+      tooltip: `Auto-${actionText} in ${hours} hours (${expiresFormatted})`,
+    };
+  }
+  const days = Math.round(diff / (1000 * 60 * 60 * 24));
+  return {
+    label: `⏳ ${days}d left`,
+    color: '#4B5563',
+    bg: '#F3F4F6',
+    tooltip: `Auto-${actionText} in ${days} days (${expiresFormatted})`,
+  };
+}
+
+function formatDropBadge(item) {
+  if (!item.isDropBoxUpload) return null;
+  const uploader = item.uploaderName || 'Guest';
+  const note = item.uploaderNote ? ` • Note: "${item.uploaderNote}"` : '';
+  return {
+    label: `📬 Dropped (${uploader})`,
+    tooltip: `Uploaded anonymously via Blind Drop Box by ${uploader}${note}`,
+  };
+}
+
+// ── Set TTL (Temporary Files Auto-Expiry) Modal ──────────────────────────────
+function SetTtlModal({ item, isFolder, onClose, setItemTtl, showToast }) {
+  const [isTemporary, setIsTemporary] = useState(item?.isTemporary ?? true);
+  const [duration, setDuration] = useState(item?.ttlDuration || '7d');
+  const [action, setAction] = useState(item?.ttlAction || 'trash');
+  const [customDate, setCustomDate] = useState('');
+  const [saving, setSaving] = useState(false);
+
+  const presets = [
+    { label: '24 Hours (1 Day)', value: '24h', desc: 'Auto-delete tomorrow' },
+    { label: '3 Days', value: '3d', desc: 'Ideal for review files' },
+    { label: '7 Days (1 Week)', value: '7d', desc: 'Great for temporary archives' },
+    { label: '14 Days (2 Weeks)', value: '14d', desc: 'Two weeks retention' },
+    { label: '30 Days (1 Month)', value: '30d', desc: 'Standard stale clean-up' },
+    { label: 'Custom Date', value: 'custom', desc: 'Select specific date' },
+  ];
+
+  const handleSave = async () => {
+    try {
+      setSaving(true);
+      let calculatedExpiresAt = null;
+
+      if (!isTemporary) {
+        await setItemTtl(item.id, isFolder, {
+          isTemporary: false,
+          ttlDuration: null,
+          ttlAction: 'trash',
+          ttlExpiresAt: null,
+        });
+        showToast('Auto-expiry rule removed.');
+        onClose();
+        return;
+      }
+
+      if (duration === 'custom') {
+        if (!customDate) {
+          alert('Please pick a custom expiration date');
+          setSaving(false);
+          return;
+        }
+        calculatedExpiresAt = new Date(customDate).toISOString();
+      }
+
+      await setItemTtl(item.id, isFolder, {
+        isTemporary: true,
+        ttlDuration: duration !== 'custom' ? duration : 'custom',
+        ttlAction: action,
+        ttlExpiresAt: calculatedExpiresAt,
+      });
+
+      showToast(`⏳ Auto-expiry rule saved: ${action === 'purge' ? 'Permanently Purge' : 'Move to Trash'}`);
+      onClose();
+    } catch (err) {
+      alert(err.message || 'Failed to update auto-expiry rule');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="modal-overlay" onClick={onClose}>
+      <div className="modal-card" onClick={e => e.stopPropagation()} style={{ maxWidth: '480px' }}>
+        <div className="modal-header">
+          <h3 style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+            <span>⏳</span> Auto-Expiry Rules (TTL)
+          </h3>
+          <button className="modal-close" onClick={onClose}>✕</button>
+        </div>
+        <div style={{ padding: '20px' }}>
+          <div style={{ fontSize: '14px', fontWeight: 700, color: '#2B2A26', marginBottom: '4px' }}>
+            {item.name}
+          </div>
+          <div style={{ fontSize: '12px', color: '#7A776E', marginBottom: '16px' }}>
+            Automate storage hygiene: automatically clean up stale downloads, installers, or one-off files without lifting a finger.
+          </div>
+
+          <div style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            padding: '12px 14px',
+            backgroundColor: '#F9F8F5',
+            border: '1px solid #DEDACD',
+            borderRadius: '10px',
+            marginBottom: '16px',
+          }}>
+            <div>
+              <div style={{ fontSize: '13px', fontWeight: 700, color: '#2B2A26' }}>Enable Auto-Expiry</div>
+              <div style={{ fontSize: '11.5px', color: '#5C5A52' }}>Schedule this {isFolder ? 'folder' : 'file'} for automated cleanup</div>
+            </div>
+            <input
+              type="checkbox"
+              checked={isTemporary}
+              onChange={e => setIsTemporary(e.target.checked)}
+              style={{ width: '18px', height: '18px', cursor: 'pointer', accentColor: '#3F6B4F' }}
+            />
+          </div>
+
+          {isTemporary && (
+            <>
+              <label style={{ display: 'block', fontSize: '11px', fontWeight: 700, color: '#7A776E', textTransform: 'uppercase', letterSpacing: '0.04em', marginBottom: '8px' }}>
+                Expiration Period
+              </label>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: '8px', marginBottom: '16px' }}>
+                {presets.map(p => {
+                  const selected = duration === p.value;
+                  return (
+                    <button
+                      key={p.value}
+                      type="button"
+                      onClick={() => setDuration(p.value)}
+                      style={{
+                        padding: '10px 12px',
+                        borderRadius: '10px',
+                        border: `1.5px solid ${selected ? '#3F6B4F' : '#DEDACD'}`,
+                        backgroundColor: selected ? '#DCE8DF' : '#FFFFFF',
+                        color: selected ? '#2F4E3B' : '#2B2A26',
+                        textAlign: 'left',
+                        cursor: 'pointer',
+                        transition: 'all 0.15s ease',
+                      }}
+                    >
+                      <div style={{ fontSize: '12.5px', fontWeight: 700 }}>{p.label}</div>
+                      <div style={{ fontSize: '10.5px', color: selected ? '#2F4E3B' : '#7A776E', opacity: 0.85 }}>{p.desc}</div>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {duration === 'custom' && (
+                <div style={{ marginBottom: '16px' }}>
+                  <label style={{ display: 'block', fontSize: '12px', fontWeight: 600, color: '#5C5A52', marginBottom: '4px' }}>
+                    Choose expiry date & time
+                  </label>
+                  <input
+                    type="datetime-local"
+                    value={customDate}
+                    onChange={e => setCustomDate(e.target.value)}
+                    style={{
+                      width: '100%',
+                      padding: '8px 12px',
+                      borderRadius: '8px',
+                      border: '1px solid #DEDACD',
+                      fontSize: '13px',
+                    }}
+                  />
+                </div>
+              )}
+
+              <label style={{ display: 'block', fontSize: '11px', fontWeight: 700, color: '#7A776E', textTransform: 'uppercase', letterSpacing: '0.04em', marginBottom: '8px' }}>
+                Action Upon Expiry
+              </label>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px', marginBottom: '20px' }}>
+                <label style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '8px',
+                  padding: '10px 12px',
+                  borderRadius: '10px',
+                  border: `1.5px solid ${action === 'trash' ? '#3F6B4F' : '#DEDACD'}`,
+                  backgroundColor: action === 'trash' ? '#DCE8DF' : '#FFFFFF',
+                  cursor: 'pointer',
+                }}>
+                  <input
+                    type="radio"
+                    name="ttlAction"
+                    value="trash"
+                    checked={action === 'trash'}
+                    onChange={() => setAction('trash')}
+                    style={{ accentColor: '#3F6B4F' }}
+                  />
+                  <div>
+                    <div style={{ fontSize: '12.5px', fontWeight: 700, color: action === 'trash' ? '#2F4E3B' : '#2B2A26' }}>
+                      Move to Trash
+                    </div>
+                    <div style={{ fontSize: '10.5px', color: '#7A776E' }}>Recoverable for 30 days</div>
+                  </div>
+                </label>
+
+                <label style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '8px',
+                  padding: '10px 12px',
+                  borderRadius: '10px',
+                  border: `1.5px solid ${action === 'purge' ? '#DC2626' : '#DEDACD'}`,
+                  backgroundColor: action === 'purge' ? '#FEE2E2' : '#FFFFFF',
+                  cursor: 'pointer',
+                }}>
+                  <input
+                    type="radio"
+                    name="ttlAction"
+                    value="purge"
+                    checked={action === 'purge'}
+                    onChange={() => setAction('purge')}
+                    style={{ accentColor: '#DC2626' }}
+                  />
+                  <div>
+                    <div style={{ fontSize: '12.5px', fontWeight: 700, color: action === 'purge' ? '#991B1B' : '#2B2A26' }}>
+                      Permanent Purge
+                    </div>
+                    <div style={{ fontSize: '10.5px', color: '#7A776E' }}>Reclaims space immediately</div>
+                  </div>
+                </label>
+              </div>
+            </>
+          )}
+
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px' }}>
+            <button type="button" className="btn btn-ghost btn-sm" onClick={onClose}>
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              disabled={saving}
+              onClick={handleSave}
+              style={{ minWidth: '100px' }}
+            >
+              {saving ? 'Saving...' : 'Apply Rule'}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ── Create Drop Box Modal ────────────────────────────────────────────────────
+function CreateDropBoxModal({ folder, onClose, createDropBox, showToast }) {
+  const [title, setTitle] = useState(folder ? `${folder.name} Drop Box` : 'Anonymous Drop Box');
+  const [description, setDescription] = useState('');
+  const [maxFileSizeMb, setMaxFileSizeMb] = useState(2048);
+  const [maxUploads, setMaxUploads] = useState('');
+  const [password, setPassword] = useState('');
+  const [createdDrop, setCreatedDrop] = useState(null);
+  const [copied, setCopied] = useState(false);
+  const [saving, setSaving] = useState(false);
+
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    try {
+      setSaving(true);
+      const res = await createDropBox({
+        folderId: folder.id,
+        title,
+        description,
+        maxFileSizeMb: Number(maxFileSizeMb) || 2048,
+        maxUploads: maxUploads ? Number(maxUploads) : null,
+        password: password || undefined,
+      });
+      setCreatedDrop(res);
+      showToast('📯 Drop Box link generated successfully!');
+    } catch (err) {
+      alert(err.message || 'Failed to create drop box');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const dropUrl = createdDrop ? `${window.location.origin}${createdDrop.dropUrl}` : '';
+
+  const handleCopy = () => {
+    if (!dropUrl) return;
+    navigator.clipboard.writeText(dropUrl);
+    setCopied(true);
+    showToast('Link copied to clipboard!');
+    setTimeout(() => setCopied(false), 2000);
+  };
+
+  return (
+    <div className="modal-overlay" onClick={onClose}>
+      <div className="modal-card" onClick={e => e.stopPropagation()} style={{ maxWidth: '520px' }}>
+        <div className="modal-header">
+          <h3 style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+            <span>📯</span> Anonymous "Blind Drop Box"
+          </h3>
+          <button className="modal-close" onClick={onClose}>✕</button>
+        </div>
+        <div style={{ padding: '20px' }}>
+          {createdDrop ? (
+            <div>
+              <div style={{
+                textAlign: 'center',
+                padding: '16px',
+                backgroundColor: '#DCFCE7',
+                border: '1px solid #86EFAC',
+                borderRadius: '12px',
+                marginBottom: '20px',
+              }}>
+                <div style={{ fontSize: '28px', marginBottom: '6px' }}>🎉</div>
+                <div style={{ fontSize: '15px', fontWeight: 800, color: '#166534', marginBottom: '4px' }}>
+                  Drop Box Live & Ready to Receive Files!
+                </div>
+                <div style={{ fontSize: '12px', color: '#15803D' }}>
+                  Anyone with this link can drop large files directly into "{folder.name}" without needing an account.
+                </div>
+              </div>
+
+              <div style={{
+                padding: '10px 14px',
+                backgroundColor: '#EFF6FF',
+                border: '1px solid #BFDBFE',
+                borderRadius: '10px',
+                fontSize: '12px',
+                color: '#1E40AF',
+                marginBottom: '16px',
+                display: 'flex',
+                gap: '8px',
+                alignItems: 'center',
+              }}>
+                <span>🔒</span>
+                <div>
+                  <b>Blind Isolation:</b> Guests can ONLY upload. They cannot see or download any other files in this folder.
+                </div>
+              </div>
+
+              <label style={{ display: 'block', fontSize: '11px', fontWeight: 700, color: '#7A776E', textTransform: 'uppercase', letterSpacing: '0.04em', marginBottom: '6px' }}>
+                Shareable Drop Box Link
+              </label>
+              <div style={{ display: 'flex', gap: '8px', marginBottom: '20px' }}>
+                <input
+                  type="text"
+                  readOnly
+                  value={dropUrl}
+                  style={{
+                    flex: 1,
+                    padding: '8px 12px',
+                    borderRadius: '8px',
+                    border: '1px solid #DEDACD',
+                    fontSize: '13px',
+                    backgroundColor: '#F9F8F5',
+                    fontFamily: 'monospace',
+                  }}
+                />
+                <button
+                  type="button"
+                  onClick={handleCopy}
+                  style={{
+                    padding: '8px 16px',
+                    borderRadius: '8px',
+                    backgroundColor: copied ? '#166534' : '#3F6B4F',
+                    color: '#fff',
+                    border: 'none',
+                    fontWeight: 700,
+                    fontSize: '13px',
+                    cursor: 'pointer',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  {copied ? 'Copied! ✓' : 'Copy Link'}
+                </button>
+              </div>
+
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px' }}>
+                <a
+                  href={dropUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="btn btn-ghost btn-sm"
+                  style={{ textDecoration: 'none', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
+                >
+                  <span>Preview Drop Portal ↗</span>
+                </a>
+                <button type="button" className="btn btn-primary btn-sm" onClick={onClose}>
+                  Done
+                </button>
+              </div>
+            </div>
+          ) : (
+            <form onSubmit={handleSubmit}>
+              <div style={{ fontSize: '12.5px', color: '#7A776E', marginBottom: '16px' }}>
+                Clients, freelancers, or friends can securely send you up to 2GB files without signing into Google or paying for Dropbox Transfer.
+              </div>
+
+              <div style={{ marginBottom: '14px' }}>
+                <label style={{ display: 'block', fontSize: '11px', fontWeight: 700, color: '#7A776E', textTransform: 'uppercase', letterSpacing: '0.04em', marginBottom: '4px' }}>
+                  Drop Box Title
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={title}
+                  onChange={e => setTitle(e.target.value)}
+                  placeholder="e.g. Q4 Invoices / Raw Video Submissions"
+                  style={{ width: '100%', padding: '8px 12px', borderRadius: '8px', border: '1px solid #DEDACD', fontSize: '13px' }}
+                />
+              </div>
+
+              <div style={{ marginBottom: '14px' }}>
+                <label style={{ display: 'block', fontSize: '11px', fontWeight: 700, color: '#7A776E', textTransform: 'uppercase', letterSpacing: '0.04em', marginBottom: '4px' }}>
+                  Instructions / Note for Guest (Optional)
+                </label>
+                <textarea
+                  rows={2}
+                  value={description}
+                  onChange={e => setDescription(e.target.value)}
+                  placeholder="e.g. Please drop your invoice in PDF format and include your business name."
+                  style={{ width: '100%', padding: '8px 12px', borderRadius: '8px', border: '1px solid #DEDACD', fontSize: '13px', fontFamily: 'inherit' }}
+                />
+              </div>
+
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px', marginBottom: '14px' }}>
+                <div>
+                  <label style={{ display: 'block', fontSize: '11px', fontWeight: 700, color: '#7A776E', textTransform: 'uppercase', letterSpacing: '0.04em', marginBottom: '4px' }}>
+                    Max File Size
+                  </label>
+                  <select
+                    value={maxFileSizeMb}
+                    onChange={e => setMaxFileSizeMb(Number(e.target.value))}
+                    style={{ width: '100%', padding: '8px 10px', borderRadius: '8px', border: '1px solid #DEDACD', fontSize: '13px' }}
+                  >
+                    <option value={100}>100 MB</option>
+                    <option value={500}>500 MB</option>
+                    <option value={1024}>1 GB (1,024 MB)</option>
+                    <option value={2048}>2 GB (2,048 MB)</option>
+                    <option value={5120}>5 GB (5,120 MB)</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label style={{ display: 'block', fontSize: '11px', fontWeight: 700, color: '#7A776E', textTransform: 'uppercase', letterSpacing: '0.04em', marginBottom: '4px' }}>
+                    Max Uploads (Optional)
+                  </label>
+                  <input
+                    type="number"
+                    min="1"
+                    placeholder="Unlimited"
+                    value={maxUploads}
+                    onChange={e => setMaxUploads(e.target.value)}
+                    style={{ width: '100%', padding: '8px 12px', borderRadius: '8px', border: '1px solid #DEDACD', fontSize: '13px' }}
+                  />
+                </div>
+              </div>
+
+              <div style={{ marginBottom: '20px' }}>
+                <label style={{ display: 'block', fontSize: '11px', fontWeight: 700, color: '#7A776E', textTransform: 'uppercase', letterSpacing: '0.04em', marginBottom: '4px' }}>
+                  Password Protection (Optional)
+                </label>
+                <input
+                  type="password"
+                  value={password}
+                  onChange={e => setPassword(e.target.value)}
+                  placeholder="Leave empty for open public drop box"
+                  style={{ width: '100%', padding: '8px 12px', borderRadius: '8px', border: '1px solid #DEDACD', fontSize: '13px' }}
+                />
+              </div>
+
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px' }}>
+                <button type="button" className="btn btn-ghost btn-sm" onClick={onClose}>
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="btn btn-primary btn-sm"
+                  disabled={saving || !title.trim()}
+                  style={{ minWidth: '120px' }}
+                >
+                  {saving ? 'Creating...' : 'Create Drop Box'}
+                </button>
+              </div>
+            </form>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ── Drop Boxes Manager Modal ────────────────────────────────────────────────
+function DropBoxesManagerModal({ onClose, fetchDropBoxes, toggleDropBox, deleteDropBox, showToast }) {
+  const [loading, setLoading] = useState(true);
+  const [dropBoxes, setDropBoxes] = useState([]);
+  const [copiedToken, setCopiedToken] = useState(null);
+
+  const load = async () => {
+    try {
+      setLoading(true);
+      const data = await fetchDropBoxes();
+      setDropBoxes(data);
+    } catch (err) {
+      console.error(err);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => { load(); }, []);
+
+  const handleToggle = async (id) => {
+    try {
+      const updated = await toggleDropBox(id);
+      setDropBoxes(prev => prev.map(db => db.id === id ? { ...db, isActive: updated.isActive } : db));
+      showToast(updated.isActive ? 'Drop box opened' : 'Drop box paused');
+    } catch (err) {
+      alert(err.message || 'Failed to toggle status');
+    }
+  };
+
+  const handleDelete = async (id) => {
+    if (!window.confirm('Delete this Drop Box? The public link will immediately stop working.')) return;
+    try {
+      await deleteDropBox(id);
+      setDropBoxes(prev => prev.filter(db => db.id !== id));
+      showToast('Drop box deleted');
+    } catch (err) {
+      alert(err.message || 'Failed to delete drop box');
+    }
+  };
+
+  const handleCopy = (token) => {
+    const url = `${window.location.origin}/drop/${token}`;
+    navigator.clipboard.writeText(url);
+    setCopiedToken(token);
+    showToast('Drop Box link copied!');
+    setTimeout(() => setCopiedToken(null), 2000);
+  };
+
+  return (
+    <div className="modal-overlay" onClick={onClose}>
+      <div className="modal-card" onClick={e => e.stopPropagation()} style={{ maxWidth: '640px' }}>
+        <div className="modal-header">
+          <h3 style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+            <span>📯</span> Active Drop Boxes
+          </h3>
+          <button className="modal-close" onClick={onClose}>✕</button>
+        </div>
+        <div style={{ padding: '20px' }}>
+          {loading ? (
+            <div style={{ textAlign: 'center', padding: '40px', color: '#7A776E' }}>Loading Drop Boxes...</div>
+          ) : dropBoxes.length === 0 ? (
+            <div style={{ textAlign: 'center', padding: '40px 10px' }}>
+              <div style={{ fontSize: '36px', marginBottom: '10px' }}>📯</div>
+              <div style={{ fontSize: '15px', fontWeight: 700, color: '#2B2A26', marginBottom: '6px' }}>
+                No Drop Boxes yet
+              </div>
+              <div style={{ fontSize: '12.5px', color: '#7A776E', maxWidth: '380px', margin: '0 auto 16px' }}>
+                Right-click any folder or click its menu and select <b>"Create Drop Box Link"</b> to generate a secure virtual drop box for guests.
+              </div>
+            </div>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', maxHeight: '420px', overflowY: 'auto' }}>
+              {dropBoxes.map(db => (
+                <div
+                  key={db.id}
+                  style={{
+                    padding: '14px 16px',
+                    borderRadius: '12px',
+                    border: '1px solid #DEDACD',
+                    backgroundColor: db.isActive ? '#FFFFFF' : '#F9F8F5',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: '12px',
+                  }}
+                >
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '3px' }}>
+                      <span style={{ fontSize: '14px', fontWeight: 700, color: '#2B2A26' }}>{db.title}</span>
+                      <span style={{
+                        fontSize: '10px',
+                        padding: '1px 6px',
+                        borderRadius: '999px',
+                        fontWeight: 700,
+                        backgroundColor: db.isActive ? '#DCFCE7' : '#FEE2E2',
+                        color: db.isActive ? '#166534' : '#991B1B',
+                      }}>
+                        {db.isActive ? 'Active' : 'Closed'}
+                      </span>
+                      {db.hasPassword && (
+                        <span style={{ fontSize: '10px', background: '#FEF3C7', color: '#92400E', padding: '1px 5px', borderRadius: '4px', fontWeight: 700 }}>
+                          🔑 Protected
+                        </span>
+                      )}
+                    </div>
+                    <div style={{ fontSize: '12px', color: '#7A776E' }}>
+                      Target folder: 📁 <b>{db.folderName}</b> • {db.uploadCount} {db.uploadCount === 1 ? 'file' : 'files'} dropped • Max {db.maxFileSizeMb}MB
+                    </div>
+                  </div>
+
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                    <button
+                      type="button"
+                      onClick={() => handleCopy(db.token)}
+                      style={{
+                        padding: '6px 10px',
+                        borderRadius: '6px',
+                        border: '1px solid #DEDACD',
+                        backgroundColor: copiedToken === db.token ? '#DCE8DF' : '#FFFFFF',
+                        color: copiedToken === db.token ? '#2F4E3B' : '#2B2A26',
+                        fontSize: '12px',
+                        fontWeight: 600,
+                        cursor: 'pointer',
+                      }}
+                    >
+                      {copiedToken === db.token ? 'Copied ✓' : 'Copy'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleToggle(db.id)}
+                      style={{
+                        padding: '6px 10px',
+                        borderRadius: '6px',
+                        border: '1px solid #DEDACD',
+                        backgroundColor: '#FFFFFF',
+                        color: db.isActive ? '#B45309' : '#166534',
+                        fontSize: '12px',
+                        fontWeight: 600,
+                        cursor: 'pointer',
+                      }}
+                    >
+                      {db.isActive ? 'Pause' : 'Open'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleDelete(db.id)}
+                      style={{
+                        padding: '6px 8px',
+                        borderRadius: '6px',
+                        border: '1px solid #FCA5A5',
+                        backgroundColor: '#FEF2F2',
+                        color: '#DC2626',
+                        fontSize: '12px',
+                        fontWeight: 600,
+                        cursor: 'pointer',
+                      }}
+                      title="Delete Drop Box"
+                    >
+                      ✕
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: '16px' }}>
+            <button type="button" className="btn btn-primary btn-sm" onClick={onClose}>
+              Close
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 
 // ── Activity Timeline & Details Drawer ──────────────────────────────────────
 function ActivityDrawer({ item, onClose, fetchFileActivity }) {
@@ -1134,7 +2303,7 @@ function ActivityDrawer({ item, onClose, fetchFileActivity }) {
   );
 }
 
-function ItemContextMenu({ item, isFolder, onRename, onEditContent, onMove, onOrganize, onActivity, onStar, onManageAccess, onCopyPublicLink, onDownload, onTrash, onClose }) {
+function ItemContextMenu({ item, isFolder, onRename, onEditContent, onMove, onOrganize, onActivity, onStar, onManageAccess, onPrivacyShield, onCopyPublicLink, onDownload, onTrash, onSetTtl, onDropBox, onClose }) {
   const menuRef = useRef(null);
   const [openUpward, setOpenUpward] = useState(false);
 
@@ -1158,12 +2327,25 @@ function ItemContextMenu({ item, isFolder, onRename, onEditContent, onMove, onOr
     }
   }, []);
 
+  const isImageFile = !isFolder && (item.mimeType?.startsWith('image/') || /\.(jpe?g|png|webp)$/i.test(item.name));
+
   return (
     <div className={`context-menu-popover ${openUpward ? 'open-upward' : ''}`} ref={menuRef} onClick={e => e.stopPropagation()}>
       {!isFolder && onEditContent && (
         <button className="context-menu-item" onClick={() => { onClose(); onEditContent(item); }}>
           <Icon name="edit" size={15} />
           <span>Edit File Content</span>
+        </button>
+      )}
+      {isImageFile && onPrivacyShield && (
+        <button className="context-menu-item" onClick={() => { onClose(); onPrivacyShield(item); }}>
+          <Icon name="shield" size={15} />
+          <span>Privacy Shield & EXIF</span>
+          {item.hasLocationData && (
+            <span style={{ fontSize: '10px', background: '#FEE2E2', color: '#DC2626', padding: '1px 5px', borderRadius: '4px', marginLeft: 'auto', fontWeight: 700 }}>
+              GPS!
+            </span>
+          )}
         </button>
       )}
       <button className="context-menu-item" onClick={() => { onClose(); onRename(item); }}>
@@ -1182,6 +2364,21 @@ function ItemContextMenu({ item, isFolder, onRename, onEditContent, onMove, onOr
         <Icon name="info" size={15} />
         <span>Details & Activity</span>
       </button>
+      <button className="context-menu-item" onClick={() => { onClose(); onSetTtl && onSetTtl(item, isFolder); }}>
+        <Icon name="clock" size={15} />
+        <span>Auto-Expiry (TTL)</span>
+        {item.isTemporary && (
+          <span style={{ fontSize: '10px', background: '#FEF3C7', color: '#B45309', padding: '1px 5px', borderRadius: '4px', marginLeft: 'auto', fontWeight: 700 }}>
+            Active
+          </span>
+        )}
+      </button>
+      {isFolder && onDropBox && (
+        <button className="context-menu-item" onClick={() => { onClose(); onDropBox(item); }}>
+          <Icon name="inbox" size={15} />
+          <span>Create Drop Box Link</span>
+        </button>
+      )}
 
       <div className="context-menu-divider" />
 
@@ -1217,14 +2414,16 @@ export default function Dashboard() {
     pauseUpload, resumeUpload, cancelUpload, pauseBatch, resumeBatch, cancelBatch, dismissUploads,
     shareFileWithUser, generatePublicLink, revokePublicLink,
     renameItem, moveItem, fetchFolderTree, fetchFileActivity,
-    fetchItemShares, revokeItemShare, updateSharePermission, updateFileContent
+    fetchItemShares, revokeItemShare, updateSharePermission, updateFileContent,
+    getFilePrivacyReport, stripFilePrivacy,
+    setItemTtl, createDropBox, fetchDropBoxes, toggleDropBox, deleteDropBox,
   } = useFiles();
 
   const location = useLocation();
   const currentPath = location.pathname;
 
   const isSharedSection = currentPath === '/shared' || currentPath === '/shared-with-me' || currentPath === '/shared-by-me';
-  
+
   const [sharedSubtab, setSharedSubtab] = useState(
     currentPath === '/shared-by-me' ? 'by-me' : 'with-me'
   );
@@ -1237,10 +2436,10 @@ export default function Dashboard() {
   // Special view type based on route
   const viewType =
     currentPath === '/trash' ? 'trash' :
-    currentPath === '/starred' ? 'starred' :
-    isSharedSection ? (sharedSubtab === 'by-me' ? 'shared-by-me' : 'shared-with-me') :
-    currentPath === '/recent' ? 'recent' :
-    'folder';
+      currentPath === '/starred' ? 'starred' :
+        isSharedSection ? (sharedSubtab === 'by-me' ? 'shared-by-me' : 'shared-with-me') :
+          currentPath === '/recent' ? 'recent' :
+            'folder';
 
   // Folder navigation stack: [ { id, name }, ... ]
   const [folderStack, setFolderStack] = useState([{ id: 'root', name: 'My Files' }]);
@@ -1252,10 +2451,17 @@ export default function Dashboard() {
   const [advancedFilters, setAdvancedFilters] = useState(null);
   const [toastMessage, setToastMessage] = useState('');
   const [manageAccessItem, setManageAccessItem] = useState(null);
+  const [privacyShieldItem, setPrivacyShieldItem] = useState(null);
   const [editingFileItem, setEditingFileItem] = useState(null);
   const [renameModalItem, setRenameModalItem] = useState(null);
   const [moveModalItem, setMoveModalItem] = useState(null);
   const [organizeModalItem, setOrganizeModalItem] = useState(null);
+  const [showDuplicatesModal, setShowDuplicatesModal] = useState(false);
+  const [showSmartOrganizeModal, setShowSmartOrganizeModal] = useState(false);
+  const [ttlModalItem, setTtlModalItem] = useState(null);
+  const [dropBoxModalFolder, setDropBoxModalFolder] = useState(null);
+  const [showDropBoxesManager, setShowDropBoxesManager] = useState(false);
+  const [temporaryFilterActive, setTemporaryFilterActive] = useState(false);
   const [activityDrawerItem, setActivityDrawerItem] = useState(null);
   const [activeMenuId, setActiveMenuId] = useState(null);
   const [draggedItem, setDraggedItem] = useState(null);
@@ -1439,6 +2645,11 @@ export default function Dashboard() {
         });
       }
     }
+  }
+
+  // Filter for Temporary (Auto-Expiry) items
+  if (temporaryFilterActive) {
+    visibleFiles = visibleFiles.filter(f => f.isTemporary);
   }
 
   // 4. Sort folders and files according to selected sort criteria (both sorted together by default)
@@ -1662,19 +2873,19 @@ export default function Dashboard() {
 
   const pageTitle =
     currentPath === '/trash' ? 'Trash' :
-    currentPath === '/starred' ? 'Starred' :
-    isSharedSection ? (sharedSubtab === 'by-me' ? 'Shared by me' : 'Shared with me') :
-    currentPath === '/storage' ? 'Storage' :
-    currentPath === '/recent' ? 'Recent' :
-    'Your files';
+      currentPath === '/starred' ? 'Starred' :
+        isSharedSection ? (sharedSubtab === 'by-me' ? 'Shared by me' : 'Shared with me') :
+          currentPath === '/storage' ? 'Storage' :
+            currentPath === '/recent' ? 'Recent' :
+              'Your files';
 
   const pageDesc =
     currentPath === '/trash' ? 'Items in trash will be permanently deleted based on your retention policy.' :
-    currentPath === '/starred' ? 'Your favorite files and folders.' :
-    isSharedSection ? (sharedSubtab === 'by-me' ? 'Files and folders you have shared with others or made public.' : 'Files and folders shared with you by other users.') :
-    currentPath === '/storage' ? 'All files sorted by size.' :
-    currentPath === '/recent' ? 'Recently accessed files.' :
-    'Everything you upload will show up here.';
+      currentPath === '/starred' ? 'Your favorite files and folders.' :
+        isSharedSection ? (sharedSubtab === 'by-me' ? 'Files and folders you have shared with others or made public.' : 'Files and folders shared with you by other users.') :
+          currentPath === '/storage' ? 'All files sorted by size.' :
+            currentPath === '/recent' ? 'Recently accessed files.' :
+              'Everything you upload will show up here.';
 
   const handleSearch = useCallback((query) => {
     if (query) {
@@ -1692,13 +2903,15 @@ export default function Dashboard() {
       <input type="file" ref={fileInputRef} style={{ display: 'none' }} multiple onChange={handleFileChange} />
       <input type="file" ref={folderInputRef} style={{ display: 'none' }} webkitdirectory="" multiple onChange={handleFolderChange} />
 
-      <Sidebar 
-        onUploadClick={handleUploadClick} 
-        onFolderUploadClick={handleFolderUploadClick} 
-        onNewFolderClick={() => setShowNewFolderInput(true)} 
+      <Sidebar
+        onUploadClick={handleUploadClick}
+        onFolderUploadClick={handleFolderUploadClick}
+        onNewFolderClick={() => setShowNewFolderInput(true)}
+        onOpenDuplicates={() => setShowDuplicatesModal(true)}
+        onOpenOrganize={() => setShowSmartOrganizeModal(true)}
       />
 
-      <main 
+      <main
         className="main-pane"
         onDragOver={handleDragOver}
         onDragLeave={handleDragLeave}
@@ -1722,10 +2935,10 @@ export default function Dashboard() {
             <h2 style={{ marginTop: '16px' }}>Drop files to upload to "{currentFolder.name}"</h2>
           </div>
         )}
-        <Topbar 
-          searchPlaceholder="Search your files…" 
-          onSearch={handleSearch} 
-          onAdvancedFilterChange={(filters) => setAdvancedFilters(filters)} 
+        <Topbar
+          searchPlaceholder="Search your files…"
+          onSearch={handleSearch}
+          onAdvancedFilterChange={(filters) => setAdvancedFilters(filters)}
         />
 
         <div className="page-header">
@@ -1823,20 +3036,20 @@ export default function Dashboard() {
         )}
 
         {previewFile && (
-          <PreviewModal 
-            file={previewFile} 
-            onClose={() => setPreviewFile(null)} 
-            onDownload={handleDownload} 
+          <PreviewModal
+            file={previewFile}
+            onClose={() => setPreviewFile(null)}
+            onDownload={handleDownload}
           />
         )}
 
         {viewType === 'folder' && currentFolder.id === 'root' && storageBreakdown && storageBreakdown.length > 0 && (
           <div className="storage-breakdown" style={{ margin: '0 32px 24px', padding: '24px', background: '#fff', borderRadius: '12px', boxShadow: '0 2px 12px rgba(0,0,0,0.04)', display: 'flex', gap: '24px', flexWrap: 'wrap' }}>
             {storageBreakdown.map(item => (
-              <div 
-                key={item.label} 
+              <div
+                key={item.label}
                 onClick={() => setStorageFilter(prev => prev === item.label ? null : item.label)}
-                style={{ 
+                style={{
                   display: 'flex', alignItems: 'center', gap: '12px', minWidth: '150px', cursor: 'pointer',
                   padding: '8px', borderRadius: '8px', transition: 'all 0.2s ease',
                   background: storageFilter === item.label ? `${item.color}15` : 'transparent',
@@ -1885,6 +3098,102 @@ export default function Dashboard() {
               keepFoldersFirst={sortKeepFoldersFirst}
               onToggleFoldersFirst={setSortKeepFoldersFirst}
             />
+
+            {/* Smart Auto-Organizer Button */}
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => setShowSmartOrganizeModal(true)}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '6px',
+                fontSize: '12px',
+                fontWeight: 600,
+                color: '#2F4E3B',
+                backgroundColor: '#EBF2ED',
+                border: '1px solid #D5E2D8',
+                borderRadius: '6px',
+                padding: '5px 10px',
+                cursor: 'pointer',
+              }}
+              title="Auto-organize loose files by type or date with interactive plan preview"
+            >
+              <Icon name="sparkles" size={14} />
+              <span>Auto-Organize</span>
+            </button>
+
+            {/* Duplicates & Storage Cleaner Button */}
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => setShowDuplicatesModal(true)}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '6px',
+                fontSize: '12px',
+                fontWeight: 600,
+                color: '#5C5A52',
+                backgroundColor: '#F4F1EA',
+                border: '1px solid #DEDACD',
+                borderRadius: '6px',
+                padding: '5px 10px',
+                cursor: 'pointer',
+              }}
+              title="Find and clean duplicate files across your drive"
+            >
+              <Icon name="layers" size={14} />
+              <span>Clean Duplicates</span>
+            </button>
+
+            {/* Temporary Files (Auto-Expiry) Toggle Button */}
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => setTemporaryFilterActive(prev => !prev)}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '6px',
+                fontSize: '12px',
+                fontWeight: 600,
+                color: temporaryFilterActive ? '#92400E' : '#5C5A52',
+                backgroundColor: temporaryFilterActive ? '#FEF3C7' : '#F4F1EA',
+                border: `1px solid ${temporaryFilterActive ? '#F59E0B' : '#DEDACD'}`,
+                borderRadius: '6px',
+                padding: '5px 10px',
+                cursor: 'pointer',
+              }}
+              title="Filter view to only auto-expiring temporary files and folders"
+            >
+              <Icon name="clock" size={14} />
+              <span>Temporary Files {files.filter(f => f.isTemporary).length > 0 ? `(${files.filter(f => f.isTemporary).length})` : ''}</span>
+            </button>
+
+            {/* Anonymous Blind Drop Box Button */}
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => setShowDropBoxesManager(true)}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '6px',
+                fontSize: '12px',
+                fontWeight: 600,
+                color: '#1E40AF',
+                backgroundColor: '#EFF6FF',
+                border: '1px solid #BFDBFE',
+                borderRadius: '6px',
+                padding: '5px 10px',
+                cursor: 'pointer',
+              }}
+              title="Manage your Anonymous Blind Drop Boxes (virtual secure mailboxes)"
+            >
+              <Icon name="inbox" size={14} />
+              <span>Drop Boxes</span>
+            </button>
 
             {/* Quick Select All in toolbar */}
             {visibleFiles.length > 0 && (
@@ -1994,16 +3303,16 @@ export default function Dashboard() {
             icon={currentPath === '/trash' ? 'trash' : 'folder'}
             title={
               currentPath === '/trash' ? 'Trash is empty' :
-              currentPath === '/starred' ? 'No starred files' :
-              currentPath === '/shared' ? 'No shared files' :
-              folderStack.length > 1 ? `"${currentFolder.name}" is empty` :
-              'No files yet'
+                currentPath === '/starred' ? 'No starred files' :
+                  currentPath === '/shared' ? 'No shared files' :
+                    folderStack.length > 1 ? `"${currentFolder.name}" is empty` :
+                      'No files yet'
             }
             description={
               currentPath === '/trash' ? 'Items you delete will show up here.' :
-              currentPath === '/starred' ? 'Star items to find them easily.' :
-              currentPath === '/shared' ? 'Files you share publicly will appear here.' :
-              'Upload your first file to start building your library.'
+                currentPath === '/starred' ? 'Star items to find them easily.' :
+                  currentPath === '/shared' ? 'Files you share publicly will appear here.' :
+                    'Upload your first file to start building your library.'
             }
             actionLabel={viewType === 'folder' ? 'Upload file' : undefined}
             onAction={viewType === 'folder' ? handleUploadClick : undefined}
@@ -2115,14 +3424,57 @@ export default function Dashboard() {
                             </span>
                           )}
                           {f.type === 'folder' ? (
-                            <button
-                              className="folder-name-btn"
-                              onClick={() => openFolder(f.id, f.name)}
-                            >
-                              {f.name}
-                            </button>
+                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                              <button
+                                className="folder-name-btn"
+                                onClick={() => openFolder(f.id, f.name)}
+                              >
+                                {f.name}
+                              </button>
+                              {f.isTemporary && (() => {
+                                const tb = formatTtlBadge(f);
+                                return tb ? (
+                                  <span style={{ fontSize: '10px', background: tb.bg, color: tb.color, padding: '1px 5px', borderRadius: '4px', fontWeight: 700 }} title={tb.tooltip}>
+                                    {tb.label}
+                                  </span>
+                                ) : null;
+                              })()}
+                            </span>
                           ) : (
-                            <span>{f.name}</span>
+                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                              <span>{f.name}</span>
+                              {f.hasLocationData && (
+                                <span style={{ fontSize: '10px', background: '#FEE2E2', color: '#DC2626', padding: '1px 5px', borderRadius: '4px', fontWeight: 700 }} title="Contains embedded GPS coordinates">
+                                  📍 GPS
+                                </span>
+                              )}
+                              {f.isExifStripped && (
+                                <span style={{ fontSize: '10px', background: '#DCE8DF', color: '#2F4E3B', padding: '1px 5px', borderRadius: '4px', fontWeight: 700 }} title="Privacy Shield: EXIF metadata sanitized">
+                                  🛡️ Clean
+                                </span>
+                              )}
+                              {f.burnAfterRead && (
+                                <span style={{ fontSize: '10px', background: '#FEF2F2', color: '#DC2626', padding: '1px 5px', borderRadius: '4px', fontWeight: 700 }} title="Burn-After-Read enabled">
+                                  🔥 Burn
+                                </span>
+                              )}
+                              {f.isTemporary && (() => {
+                                const tb = formatTtlBadge(f);
+                                return tb ? (
+                                  <span style={{ fontSize: '10px', background: tb.bg, color: tb.color, padding: '1px 5px', borderRadius: '4px', fontWeight: 700 }} title={tb.tooltip}>
+                                    {tb.label}
+                                  </span>
+                                ) : null;
+                              })()}
+                              {f.isDropBoxUpload && (() => {
+                                const dbBadge = formatDropBadge(f);
+                                return dbBadge ? (
+                                  <span style={{ fontSize: '10px', background: '#EFF6FF', color: '#1E40AF', border: '1px solid #BFDBFE', padding: '1px 5px', borderRadius: '4px', fontWeight: 700 }} title={dbBadge.tooltip}>
+                                    {dbBadge.label}
+                                  </span>
+                                ) : null;
+                              })()}
+                            </span>
                           )}
                         </div>
                         {f.status === 'uploading' && (
@@ -2182,7 +3534,7 @@ export default function Dashboard() {
                           >
                             <Icon name="star" size={16} />
                           </button>
-                          
+
                           {/* 3-Dot Context Menu */}
                           <div style={{ position: 'relative' }}>
                             <button
@@ -2208,9 +3560,12 @@ export default function Dashboard() {
                                 onStar={toggleStar}
                                 onShare={setManageAccessItem}
                                 onManageAccess={setManageAccessItem}
+                                onPrivacyShield={setPrivacyShieldItem}
                                 onCopyPublicLink={handleCopyPublicLinkDirect}
                                 onDownload={handleDownload}
                                 onTrash={moveToTrash}
+                                onSetTtl={(item, isFolder) => setTtlModalItem({ item, isFolder })}
+                                onDropBox={(item) => setDropBoxModalFolder(item)}
                                 onClose={() => setActiveMenuId(null)}
                               />
                             )}
@@ -2232,8 +3587,8 @@ export default function Dashboard() {
         {!loading && visibleFiles.length > 0 && view === 'grid' && (
           <div className="file-grid" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(200px, 1fr))', gap: '16px' }}>
             {visibleFiles.map(f => (
-              <div 
-                key={f.id} 
+              <div
+                key={f.id}
                 className={`file-card ${dragOverFolderId === f.id ? 'drag-target-hover' : ''}`}
                 draggable={f.status !== 'trash'}
                 onDragStart={(e) => {
@@ -2354,9 +3709,12 @@ export default function Dashboard() {
                         onStar={toggleStar}
                         onShare={setManageAccessItem}
                         onManageAccess={setManageAccessItem}
+                        onPrivacyShield={setPrivacyShieldItem}
                         onCopyPublicLink={handleCopyPublicLinkDirect}
                         onDownload={handleDownload}
                         onTrash={moveToTrash}
+                        onSetTtl={(item, isFolder) => setTtlModalItem({ item, isFolder })}
+                        onDropBox={(item) => setDropBoxModalFolder(item)}
                         onClose={() => setActiveMenuId(null)}
                       />
                     )}
@@ -2385,6 +3743,37 @@ export default function Dashboard() {
                       </span>
                     )}
                     <span>{f.name}</span>
+                    {f.hasLocationData && (
+                      <span style={{ fontSize: '9px', background: '#FEE2E2', color: '#DC2626', padding: '1px 4px', borderRadius: '3px', fontWeight: 700 }} title="GPS coordinates embedded">
+                        📍 GPS
+                      </span>
+                    )}
+                    {f.isExifStripped && (
+                      <span style={{ fontSize: '9px', background: '#DCE8DF', color: '#2F4E3B', padding: '1px 4px', borderRadius: '3px', fontWeight: 700 }} title="EXIF sanitized">
+                        🛡️ Clean
+                      </span>
+                    )}
+                    {f.burnAfterRead && (
+                      <span style={{ fontSize: '9px', background: '#FEF2F2', color: '#DC2626', padding: '1px 4px', borderRadius: '3px', fontWeight: 700 }} title="Burn-After-Read enabled">
+                        🔥 Burn
+                      </span>
+                    )}
+                    {f.isTemporary && (() => {
+                      const tb = formatTtlBadge(f);
+                      return tb ? (
+                        <span style={{ fontSize: '9px', background: tb.bg, color: tb.color, padding: '1px 4px', borderRadius: '3px', fontWeight: 700 }} title={tb.tooltip}>
+                          {tb.label}
+                        </span>
+                      ) : null;
+                    })()}
+                    {f.isDropBoxUpload && (() => {
+                      const dbBadge = formatDropBadge(f);
+                      return dbBadge ? (
+                        <span style={{ fontSize: '9px', background: '#EFF6FF', color: '#1E40AF', border: '1px solid #BFDBFE', padding: '1px 4px', borderRadius: '3px', fontWeight: 700 }} title={dbBadge.tooltip}>
+                          {dbBadge.label}
+                        </span>
+                      ) : null;
+                    })()}
                   </div>
                   {f.status === 'uploading' && (
                     <div style={{ width: '80%', height: '4px', background: '#E2E8F0', borderRadius: '2px', overflow: 'hidden', margin: '6px auto 2px' }}>
@@ -2440,6 +3829,17 @@ export default function Dashboard() {
           onShareWithUser={shareFileWithUser}
           onGeneratePublicLink={generatePublicLink}
           onRevokePublicLink={revokePublicLink}
+        />
+      )}
+
+      {/* Privacy Shield & Metadata Stripper Modal */}
+      {privacyShieldItem && (
+        <PrivacyShieldModal
+          item={privacyShieldItem}
+          onClose={() => setPrivacyShieldItem(null)}
+          getFilePrivacyReport={getFilePrivacyReport}
+          stripFilePrivacy={stripFilePrivacy}
+          showToast={showToast}
         />
       )}
 
@@ -2499,6 +3899,52 @@ export default function Dashboard() {
         />
       )}
 
+      {/* Duplicates & Quota Cleaner Modal */}
+      <DuplicatesModal
+        isOpen={showDuplicatesModal}
+        onClose={() => setShowDuplicatesModal(false)}
+      />
+
+      {/* Smart Drive Auto-Organizer Modal */}
+      <SmartOrganizeModal
+        isOpen={showSmartOrganizeModal}
+        onClose={() => setShowSmartOrganizeModal(false)}
+        currentFolderId={currentFolder.id}
+        currentFolderName={currentFolder.name}
+      />
+
+      {/* Auto-Expiry (TTL) Modal */}
+      {ttlModalItem && (
+        <SetTtlModal
+          item={ttlModalItem.item}
+          isFolder={ttlModalItem.isFolder}
+          onClose={() => setTtlModalItem(null)}
+          setItemTtl={setItemTtl}
+          showToast={showToast}
+        />
+      )}
+
+      {/* Create Anonymous Blind Drop Box Modal */}
+      {dropBoxModalFolder && (
+        <CreateDropBoxModal
+          folder={dropBoxModalFolder}
+          onClose={() => setDropBoxModalFolder(null)}
+          createDropBox={createDropBox}
+          showToast={showToast}
+        />
+      )}
+
+      {/* Active Drop Boxes Manager Modal */}
+      {showDropBoxesManager && (
+        <DropBoxesManagerModal
+          onClose={() => setShowDropBoxesManager(false)}
+          fetchDropBoxes={fetchDropBoxes}
+          toggleDropBox={toggleDropBox}
+          deleteDropBox={deleteDropBox}
+          showToast={showToast}
+        />
+      )}
+
       {uploadingFiles.length > 0 && (
         <div style={{ position: 'fixed', bottom: '24px', right: '24px', zIndex: 1000, display: 'flex', flexDirection: 'column', gap: '16px' }}>
           {Object.values(
@@ -2512,13 +3958,13 @@ export default function Dashboard() {
             const totalFiles = batch.files.length;
             const completed = batch.files.filter(f => f.status === 'completed').length;
             const globalProgress = Math.round(batch.progressSum / totalFiles);
-            
+
             const anyUploading = batch.files.some(f => f.status === 'uploading' || f.status === 'pending');
             const anyPaused = batch.files.some(f => f.status === 'paused');
             const allPaused = !anyUploading && anyPaused;
             const allDone = batch.files.every(f => f.status === 'completed' || f.status === 'cancelled' || f.status === 'error');
             const allCancelled = batch.files.every(f => f.status === 'cancelled');
-            
+
             const isExpanded = expandedBatches[batch.id] || false;
 
             return (
@@ -2587,7 +4033,7 @@ export default function Dashboard() {
                     <span style={{ fontSize: '0.8rem', color: '#5C5A52' }}>
                       {allCancelled ? 'All files reverted.' : allDone ? 'All files successfully uploaded.' : `${completed} of ${totalFiles} items complete`}
                     </span>
-                    <button 
+                    <button
                       onClick={() => setExpandedBatches(prev => ({ ...prev, [batch.id]: !prev[batch.id] }))}
                       style={{ background: 'transparent', border: 'none', color: '#3F6B4F', cursor: 'pointer', fontSize: '0.8rem', fontWeight: 600, display: 'flex', alignItems: 'center', gap: '4px' }}
                     >

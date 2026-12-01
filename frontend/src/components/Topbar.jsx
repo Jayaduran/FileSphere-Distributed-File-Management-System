@@ -8,6 +8,7 @@ export default function Topbar({ searchPlaceholder = 'Search…', breadcrumb, on
   const { user } = useAuth();
   const location = useLocation();
   const [searchTerm, setSearchTerm] = useState('');
+  const [isSearchFocused, setIsSearchFocused] = useState(false);
   const [showNotifications, setShowNotifications] = useState(false);
   const [showFilterPopover, setShowFilterPopover] = useState(false);
   const [sharedFiles, setSharedFiles] = useState([]);
@@ -162,6 +163,8 @@ export default function Topbar({ searchPlaceholder = 'Search…', breadcrumb, on
             placeholder={searchPlaceholder} 
             value={searchTerm}
             onChange={(e) => setSearchTerm(e.target.value)}
+            onFocus={() => setIsSearchFocused(true)}
+            onBlur={() => setIsSearchFocused(false)}
           />
           {searchTerm && (
             <button
@@ -182,6 +185,60 @@ export default function Topbar({ searchPlaceholder = 'Search…', breadcrumb, on
             >
               <Icon name="x" size={14} />
             </button>
+          )}
+
+          {/* Quick Syntax Hint Pill Bar when user focuses the search box */}
+          {isSearchFocused && (
+            <div
+              style={{
+                position: 'absolute',
+                top: 'calc(100% + 6px)',
+                left: 0,
+                right: 0,
+                background: '#FFFFFF',
+                border: '1px solid #DEDACD',
+                borderRadius: '8px',
+                boxShadow: '0 8px 24px rgba(43,42,38,0.12)',
+                padding: '8px 12px',
+                zIndex: 100,
+                fontSize: '11.5px',
+                color: '#737067',
+                display: 'flex',
+                alignItems: 'center',
+                gap: '6px',
+                flexWrap: 'wrap',
+                animation: 'fadeInScale 0.15s ease',
+              }}
+            >
+              <span style={{ fontWeight: 600, color: '#3F6B4F', display: 'flex', alignItems: 'center', gap: '4px' }}>
+                <Icon name="sparkles" size={12} />
+                <span>Quick operators:</span>
+              </span>
+              {['type:image', 'type:document', 'ext:pdf', '>10MB', 'is:starred', 'modified:week'].map((tag) => (
+                <button
+                  key={tag}
+                  type="button"
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    setSearchTerm((prev) => (prev ? `${prev.trim()} ${tag}` : tag));
+                  }}
+                  style={{
+                    background: '#F4F1EA',
+                    border: '1px solid #EDE9DE',
+                    borderRadius: '4px',
+                    padding: '2px 7px',
+                    fontSize: '11px',
+                    cursor: 'pointer',
+                    color: '#2B2A26',
+                    fontWeight: 500,
+                  }}
+                  onMouseEnter={(e) => (e.currentTarget.style.background = '#EBF2ED')}
+                  onMouseLeave={(e) => (e.currentTarget.style.background = '#F4F1EA')}
+                >
+                  {tag}
+                </button>
+              ))}
+            </div>
           )}
         </div>
 

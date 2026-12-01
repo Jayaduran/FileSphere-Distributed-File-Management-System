@@ -5,6 +5,15 @@ import crypto from 'crypto';
 export interface PublicLinkOptions {
   allowDownload: boolean;
   permission: 'VIEW' | 'EDIT';
+  burnAfterRead?: boolean;
+  maxDownloads?: number | null;
+  downloadCount?: number;
+  linkExpiresAt?: string | null;
+  burnFileOnExpiry?: boolean;
+  isBurned?: boolean;
+  burnedAt?: string | null;
+  burnedReason?: string | null;
+  stripExifOnShare?: boolean;
 }
 
 const SETTINGS_FILE = path.resolve(process.cwd(), 'public_settings.json');
@@ -111,6 +120,15 @@ export function setPublicLinkOptions(token: string, options: Partial<PublicLinkO
   settingsCache[token] = {
     allowDownload: options.allowDownload !== undefined ? Boolean(options.allowDownload) : existing.allowDownload,
     permission: options.permission === 'EDIT' ? 'EDIT' : 'VIEW',
+    burnAfterRead: options.burnAfterRead !== undefined ? Boolean(options.burnAfterRead) : existing.burnAfterRead,
+    maxDownloads: options.maxDownloads !== undefined ? options.maxDownloads : existing.maxDownloads,
+    downloadCount: options.downloadCount !== undefined ? options.downloadCount : (existing.downloadCount || 0),
+    linkExpiresAt: options.linkExpiresAt !== undefined ? options.linkExpiresAt : existing.linkExpiresAt,
+    burnFileOnExpiry: options.burnFileOnExpiry !== undefined ? Boolean(options.burnFileOnExpiry) : existing.burnFileOnExpiry,
+    isBurned: options.isBurned !== undefined ? Boolean(options.isBurned) : existing.isBurned,
+    burnedAt: options.burnedAt !== undefined ? options.burnedAt : existing.burnedAt,
+    burnedReason: options.burnedReason !== undefined ? options.burnedReason : existing.burnedReason,
+    stripExifOnShare: options.stripExifOnShare !== undefined ? Boolean(options.stripExifOnShare) : existing.stripExifOnShare,
   };
   persist();
 }

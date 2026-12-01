@@ -1,8 +1,12 @@
 import { Request, Response } from 'express';
+import path from 'path';
 import prisma from '../config/db';
 import transporter from '../config/mail';
 import { fileMetadataSelect } from '../utils/fileSelect';
 import { getPublicLinkOptions, createSignedShareToken } from '../utils/publicLinkStore';
+import { computeBufferHash, categorizeByExtensionOrMime } from '../utils/fileSignature';
+import { resolveUniqueFileName } from './files';
+import { updateFolderSize } from '../utils/folderSize';
 
 const getTrashedFolderIds = async (userId: string): Promise<Set<string>> => {
   const trashedFolders = await prisma.folder.findMany({
@@ -94,32 +98,187 @@ export const getStarred = async (req: Request, res: Response): Promise<void> => 
   }
 };
 
+function parseSearchOperators(rawQuery: string) {
+  const tokens = rawQuery.trim().split(/\s+/);
+  const freeTextWords: string[] = [];
+  let category: string | undefined;
+  let ext: string | undefined;
+  let minSize: number | undefined;
+  let maxSize: number | undefined;
+  let isStarred: boolean | undefined;
+  let afterDate: Date | undefined;
+  let beforeDate: Date | undefined;
+
+  for (const token of tokens) {
+    if (!token) continue;
+    const lower = token.toLowerCase();
+
+    if (lower.startsWith('type:')) {
+      const val = lower.slice(5).trim();
+      if (['image', 'images', 'img'].includes(val)) category = 'image';
+      else if (['document', 'documents', 'doc', 'docs'].includes(val)) category = 'document';
+      else if (['video', 'videos', 'movie', 'movies'].includes(val)) category = 'video';
+      else if (['audio', 'music', 'sound', 'sounds'].includes(val)) category = 'audio';
+      else if (['archive', 'archives', 'zip'].includes(val)) category = 'archive';
+      else if (['code', 'dev', 'script', 'scripts'].includes(val)) category = 'code';
+      else category = val;
+      continue;
+    }
+
+    if (lower.startsWith('ext:')) {
+      ext = lower.slice(4).replace(/^\./, '').trim();
+      continue;
+    }
+    if (lower.startsWith('*.') && lower.length > 2) {
+      ext = lower.slice(2).trim();
+      continue;
+    }
+
+    if (lower === 'is:starred' || lower === 'starred:true') {
+      isStarred = true;
+      continue;
+    }
+    if (lower === 'starred:false') {
+      isStarred = false;
+      continue;
+    }
+
+    const sizeMatch = lower.match(/^([><]=?)([0-9.]+)(kb|mb|gb|b)?$/);
+    if (sizeMatch) {
+      const op = sizeMatch[1];
+      const num = parseFloat(sizeMatch[2]);
+      const unit = sizeMatch[3] || 'b';
+      let multiplier = 1;
+      if (unit === 'kb') multiplier = 1024;
+      else if (unit === 'mb') multiplier = 1024 * 1024;
+      else if (unit === 'gb') multiplier = 1024 * 1024 * 1024;
+      const bytes = Math.round(num * multiplier);
+
+      if (op === '>' || op === '>=') {
+        minSize = bytes;
+      } else if (op === '<' || op === '<=') {
+        maxSize = bytes;
+      }
+      continue;
+    }
+
+    if (lower.startsWith('modified:')) {
+      const timeframe = lower.slice(9);
+      const now = new Date();
+      if (timeframe === 'today') {
+        afterDate = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+      } else if (timeframe === 'week' || timeframe === 'last-week' || timeframe === 'this-week') {
+        afterDate = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
+      } else if (timeframe === 'month' || timeframe === 'this-month') {
+        afterDate = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+      } else if (timeframe === 'year' || timeframe === 'this-year') {
+        afterDate = new Date(now.getFullYear(), 0, 1);
+      }
+      continue;
+    }
+
+    if (lower.startsWith('after:')) {
+      const d = new Date(lower.slice(6));
+      if (!isNaN(d.getTime())) afterDate = d;
+      continue;
+    }
+
+    if (lower.startsWith('before:')) {
+      const d = new Date(lower.slice(7));
+      if (!isNaN(d.getTime())) beforeDate = d;
+      continue;
+    }
+
+    freeTextWords.push(token);
+  }
+
+  return {
+    freeText: freeTextWords.join(' ').trim(),
+    category,
+    ext,
+    minSize,
+    maxSize,
+    isStarred,
+    afterDate,
+    beforeDate,
+  };
+}
+
 export const search = async (req: Request, res: Response): Promise<void> => {
   try {
     const userId = (req as any).user.id;
     const query = req.query.q as string;
 
-    if (!query) {
+    if (!query || !query.trim()) {
       res.status(400).json({ message: 'Query parameter "q" is required' });
       return;
     }
 
+    const parsed = parseSearchOperators(query);
+
+    // Build Prisma query conditions for File
+    const fileWhere: any = {
+      userId,
+      isTrashed: false,
+    };
+
+    if (parsed.freeText) {
+      fileWhere.name = { contains: parsed.freeText, mode: 'insensitive' };
+    }
+
+    if (parsed.ext) {
+      fileWhere.name = {
+        ...(fileWhere.name || {}),
+        endsWith: '.' + parsed.ext,
+        mode: 'insensitive',
+      };
+    }
+
+    if (parsed.isStarred !== undefined) {
+      fileWhere.isStarred = parsed.isStarred;
+    }
+
+    if (parsed.minSize !== undefined || parsed.maxSize !== undefined) {
+      fileWhere.size = {};
+      if (parsed.minSize !== undefined) fileWhere.size.gte = parsed.minSize;
+      if (parsed.maxSize !== undefined) fileWhere.size.lte = parsed.maxSize;
+    }
+
+    if (parsed.afterDate || parsed.beforeDate) {
+      fileWhere.createdAt = {};
+      if (parsed.afterDate) fileWhere.createdAt.gte = parsed.afterDate;
+      if (parsed.beforeDate) fileWhere.createdAt.lte = parsed.beforeDate;
+    }
+
+    // Build Folder query (only if user is not specifically filtering by file attributes like size/ext/type)
+    const canSearchFolders = !parsed.category && !parsed.ext && parsed.minSize === undefined && parsed.maxSize === undefined;
+    const folderWhere: any = {
+      userId,
+      isTrashed: false,
+    };
+
+    if (parsed.freeText) {
+      folderWhere.name = { contains: parsed.freeText, mode: 'insensitive' };
+    }
+    if (parsed.isStarred !== undefined) {
+      folderWhere.isStarred = parsed.isStarred;
+    }
+    if (parsed.afterDate || parsed.beforeDate) {
+      folderWhere.createdAt = {};
+      if (parsed.afterDate) folderWhere.createdAt.gte = parsed.afterDate;
+      if (parsed.beforeDate) folderWhere.createdAt.lte = parsed.beforeDate;
+    }
+
     const [trashedFolderIds, folders, files] = await Promise.all([
       getTrashedFolderIds(userId),
-      prisma.folder.findMany({
-        where: {
-          userId,
-          isTrashed: false,
-          name: { contains: query },
-        },
-        include: { parent: { select: { name: true } } },
-      }),
+      canSearchFolders
+        ? prisma.folder.findMany({
+            where: folderWhere,
+            include: { parent: { select: { name: true } } },
+          })
+        : Promise.resolve([]),
       prisma.file.findMany({
-        where: {
-          userId,
-          isTrashed: false,
-          name: { contains: query },
-        },
+        where: fileWhere,
         select: {
           ...fileMetadataSelect,
           folder: { select: { name: true } },
@@ -127,10 +286,24 @@ export const search = async (req: Request, res: Response): Promise<void> => {
       }),
     ]);
 
-    const filteredFolders = folders.filter(f => !trashedFolderIds.has(f.id));
-    const filteredFiles = files.filter(f => !f.folderId || !trashedFolderIds.has(f.folderId));
+    // If category filter is requested, filter files in memory using robust categorization
+    let matchingFiles = files;
+    if (parsed.category) {
+      matchingFiles = files.filter(f => {
+        const ext = path.extname(f.name).toLowerCase().replace('.', '');
+        const cat = categorizeByExtensionOrMime(ext, f.mimeType);
+        return cat === parsed.category;
+      });
+    }
 
-    res.json({ folders: filteredFolders, files: filteredFiles });
+    const filteredFolders = folders.filter(f => !trashedFolderIds.has(f.id));
+    const filteredFiles = matchingFiles.filter(f => !f.folderId || !trashedFolderIds.has(f.folderId));
+
+    res.json({
+      folders: filteredFolders,
+      files: filteredFiles,
+      parsedQuery: parsed,
+    });
   } catch (error) {
     console.error('search error:', error);
     res.status(500).json({ message: 'Internal server error' });
@@ -621,6 +794,443 @@ export const updateSharePermission = async (req: Request, res: Response): Promis
     res.json(updated);
   } catch (error) {
     console.error('updateSharePermission error:', error);
+    res.status(500).json({ message: 'Internal server error' });
+  }
+};
+
+function formatSize(bytes: number): string {
+  if (!bytes || bytes === 0) return '0 B';
+  const k = 1024;
+  const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
+  const i = Math.floor(Math.log(bytes) / Math.log(k));
+  return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
+}
+
+// -----------------------------------------------------------------------
+// 1. DUPLICATE FILE DETECTION & STORAGE CLEANER (Inspired by Mise)
+// -----------------------------------------------------------------------
+
+export const getDuplicates = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const userId = (req as any).user.id;
+
+    const files = await prisma.file.findMany({
+      where: {
+        userId,
+        isTrashed: false,
+        size: { gt: 0 },
+      },
+      select: {
+        id: true,
+        name: true,
+        originalName: true,
+        mimeType: true,
+        size: true,
+        contentHash: true,
+        folderId: true,
+        data: true,
+        createdAt: true,
+        lastAccessed: true,
+        folder: { select: { id: true, name: true } },
+      },
+      orderBy: { createdAt: 'asc' },
+    });
+
+    // Backfill any missing contentHash if data buffer is present
+    const filesNeedingHash = files.filter(f => !f.contentHash && f.data);
+    if (filesNeedingHash.length > 0) {
+      await Promise.all(
+        filesNeedingHash.map(async (f) => {
+          const hash = computeBufferHash(f.data!);
+          f.contentHash = hash;
+          await prisma.file.update({
+            where: { id: f.id },
+            data: { contentHash: hash },
+            select: { id: true },
+          }).catch(console.error);
+        })
+      );
+    }
+
+    // Group files by contentHash
+    const hashMap = new Map<string, typeof files>();
+    for (const f of files) {
+      if (!f.contentHash) continue;
+      const list = hashMap.get(f.contentHash) || [];
+      list.push(f);
+      hashMap.set(f.contentHash, list);
+    }
+
+    const groups: Array<{
+      contentHash: string;
+      fileName: string;
+      mimeType: string;
+      size: number;
+      count: number;
+      reclaimableBytes: number;
+      files: Array<{
+        id: string;
+        name: string;
+        originalName: string;
+        folderId: string | null;
+        folderName: string;
+        size: number;
+        mimeType: string;
+        createdAt: Date;
+        lastAccessed: Date;
+      }>;
+    }> = [];
+
+    let totalDuplicateFiles = 0;
+    let totalReclaimableBytes = 0;
+
+    for (const [hash, groupFiles] of hashMap.entries()) {
+      if (groupFiles.length > 1) {
+        const sizePerCopy = groupFiles[0].size;
+        const wasted = (groupFiles.length - 1) * sizePerCopy;
+        totalDuplicateFiles += groupFiles.length - 1;
+        totalReclaimableBytes += wasted;
+
+        groups.push({
+          contentHash: hash,
+          fileName: groupFiles[0].name,
+          mimeType: groupFiles[0].mimeType,
+          size: sizePerCopy,
+          count: groupFiles.length,
+          reclaimableBytes: wasted,
+          files: groupFiles.map((gf) => ({
+            id: gf.id,
+            name: gf.name,
+            originalName: gf.originalName,
+            folderId: gf.folderId,
+            folderName: gf.folder?.name || 'Root Drive',
+            size: gf.size,
+            mimeType: gf.mimeType,
+            createdAt: gf.createdAt,
+            lastAccessed: gf.lastAccessed,
+          })),
+        });
+      }
+    }
+
+    // Sort largest space wasters first
+    groups.sort((a, b) => b.reclaimableBytes - a.reclaimableBytes);
+
+    res.json({
+      groups,
+      totalDuplicateGroups: groups.length,
+      totalDuplicateFiles,
+      totalReclaimableBytes,
+      totalReclaimableFormatted: formatSize(totalReclaimableBytes),
+    });
+  } catch (error) {
+    console.error('getDuplicates error:', error);
+    res.status(500).json({ message: 'Internal server error' });
+  }
+};
+
+export const cleanupDuplicates = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const userId = (req as any).user.id;
+    const { keep = 'oldest', fileIds, mode = 'trash' } = req.body;
+
+    let targetFileIds: string[] = [];
+
+    if (Array.isArray(fileIds) && fileIds.length > 0) {
+      targetFileIds = fileIds;
+    } else {
+      const files = await prisma.file.findMany({
+        where: { userId, isTrashed: false, size: { gt: 0 } },
+        select: { id: true, contentHash: true, createdAt: true },
+        orderBy: { createdAt: 'asc' },
+      });
+
+      const hashMap = new Map<string, typeof files>();
+      for (const f of files) {
+        if (!f.contentHash) continue;
+        const list = hashMap.get(f.contentHash) || [];
+        list.push(f);
+        hashMap.set(f.contentHash, list);
+      }
+
+      for (const groupFiles of hashMap.values()) {
+        if (groupFiles.length > 1) {
+          if (keep === 'newest') {
+            const toRemove = groupFiles.slice(0, groupFiles.length - 1);
+            targetFileIds.push(...toRemove.map(f => f.id));
+          } else {
+            const toRemove = groupFiles.slice(1);
+            targetFileIds.push(...toRemove.map(f => f.id));
+          }
+        }
+      }
+    }
+
+    if (targetFileIds.length === 0) {
+      res.json({ success: true, count: 0, reclaimedBytes: 0, message: 'No duplicate files to clean.' });
+      return;
+    }
+
+    const filesToClean = await prisma.file.findMany({
+      where: { id: { in: targetFileIds }, userId },
+      select: { id: true, size: true, folderId: true },
+    });
+
+    const reclaimedBytes = filesToClean.reduce((acc, f) => acc + f.size, 0);
+
+    if (mode === 'permanent') {
+      await prisma.file.deleteMany({
+        where: { id: { in: filesToClean.map(f => f.id) } },
+      });
+    } else {
+      await prisma.file.updateMany({
+        where: { id: { in: filesToClean.map(f => f.id) } },
+        data: { isTrashed: true },
+      });
+    }
+
+    for (const f of filesToClean) {
+      if (f.folderId) {
+        updateFolderSize(f.folderId, -f.size).catch(console.error);
+      }
+    }
+
+    res.json({
+      success: true,
+      count: filesToClean.length,
+      reclaimedBytes,
+      message: `Cleaned up ${filesToClean.length} duplicate file(s) and reclaimed ${formatSize(reclaimedBytes)}.`,
+    });
+  } catch (error) {
+    console.error('cleanupDuplicates error:', error);
+    res.status(500).json({ message: 'Internal server error' });
+  }
+};
+
+// -----------------------------------------------------------------------
+// 2. SMART AUTO-ORGANIZER (Plan Preview & Safe Execution)
+// -----------------------------------------------------------------------
+
+function getTargetFolderName(fileName: string, mimeType?: string, strategy: 'by-type' | 'by-date' = 'by-type', createdAt?: Date): string {
+  if (strategy === 'by-date' && createdAt) {
+    const d = new Date(createdAt);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+  }
+
+  const ext = path.extname(fileName).toLowerCase().replace('.', '');
+  const m = (mimeType || '').toLowerCase();
+
+  if (m.startsWith('image/') || ['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp', 'ico', 'avif'].includes(ext)) {
+    return 'Images';
+  }
+  if (['xls', 'xlsx', 'csv', 'ods'].includes(ext) || m.includes('spreadsheet') || m.includes('excel')) {
+    return 'Spreadsheets';
+  }
+  if (['ppt', 'pptx', 'key'].includes(ext) || m.includes('presentation') || m.includes('powerpoint')) {
+    return 'Presentations';
+  }
+  if (['pdf', 'doc', 'docx', 'txt', 'rtf', 'odt', 'pages', 'epub'].includes(ext) || m.includes('pdf') || m.includes('word') || m.includes('document')) {
+    return 'Documents';
+  }
+  if (m.startsWith('video/') || ['mp4', 'mkv', 'avi', 'mov', 'webm', 'wmv'].includes(ext)) {
+    return 'Videos';
+  }
+  if (m.startsWith('audio/') || ['mp3', 'wav', 'flac', 'ogg', 'm4a', 'aac'].includes(ext)) {
+    return 'Audio';
+  }
+  if (m.includes('zip') || m.includes('tar') || m.includes('compressed') || ['zip', 'rar', '7z', 'tar', 'gz', 'bz2'].includes(ext)) {
+    return 'Archives';
+  }
+  if (['js', 'ts', 'jsx', 'tsx', 'py', 'java', 'c', 'cpp', 'cs', 'go', 'rs', 'php', 'html', 'css', 'json', 'sql', 'sh', 'dart'].includes(ext)) {
+    return 'Code & Data';
+  }
+  return 'Other Files';
+}
+
+export const getOrganizePlan = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const userId = (req as any).user.id;
+    const { folderId, strategy = 'by-type' } = req.body;
+    const targetFolderId = folderId && folderId !== 'root' ? folderId : null;
+
+    // Get all files in this specific folder
+    const files = await prisma.file.findMany({
+      where: {
+        userId,
+        isTrashed: false,
+        folderId: targetFolderId,
+      },
+      select: {
+        id: true,
+        name: true,
+        originalName: true,
+        mimeType: true,
+        size: true,
+        createdAt: true,
+        folderId: true,
+      },
+      orderBy: { name: 'asc' },
+    });
+
+    const moves: Array<{
+      fileId: string;
+      fileName: string;
+      size: number;
+      mimeType: string;
+      targetFolderName: string;
+    }> = [];
+
+    const bucketMap = new Map<string, { count: number; size: number; files: Array<{ id: string; name: string; size: number; mimeType: string }> }>();
+
+    for (const f of files) {
+      const targetFolder = getTargetFolderName(f.name, f.mimeType, strategy, f.createdAt);
+      moves.push({
+        fileId: f.id,
+        fileName: f.name,
+        size: f.size,
+        mimeType: f.mimeType,
+        targetFolderName: targetFolder,
+      });
+
+      const b = bucketMap.get(targetFolder) || { count: 0, size: 0, files: [] };
+      b.count += 1;
+      b.size += f.size;
+      b.files.push({ id: f.id, name: f.name, size: f.size, mimeType: f.mimeType });
+      bucketMap.set(targetFolder, b);
+    }
+
+    const buckets = Array.from(bucketMap.entries()).map(([name, data]) => ({
+      name,
+      count: data.count,
+      size: data.size,
+      sizeFormatted: formatSize(data.size),
+      files: data.files,
+    }));
+
+    buckets.sort((a, b) => b.count - a.count);
+
+    const totalFiles = moves.length;
+    const totalSize = moves.reduce((sum, m) => sum + m.size, 0);
+
+    res.json({
+      folderId: targetFolderId,
+      strategy,
+      totalFiles,
+      totalSize,
+      totalSizeFormatted: formatSize(totalSize),
+      buckets,
+      moves,
+    });
+  } catch (error) {
+    console.error('getOrganizePlan error:', error);
+    res.status(500).json({ message: 'Internal server error' });
+  }
+};
+
+export const executeOrganize = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const userId = (req as any).user.id;
+    const { folderId, strategy = 'by-type', fileIds } = req.body;
+    const targetFolderId = folderId && folderId !== 'root' ? folderId : null;
+
+    const fileWhere: any = {
+      userId,
+      isTrashed: false,
+      folderId: targetFolderId,
+    };
+
+    if (Array.isArray(fileIds) && fileIds.length > 0) {
+      fileWhere.id = { in: fileIds };
+    }
+
+    const files = await prisma.file.findMany({
+      where: fileWhere,
+      select: {
+        id: true,
+        name: true,
+        originalName: true,
+        mimeType: true,
+        size: true,
+        createdAt: true,
+      },
+    });
+
+    if (files.length === 0) {
+      res.json({ success: true, movedCount: 0, message: 'No files to organize.' });
+      return;
+    }
+
+    // Determine target folder names
+    const folderNameToFiles = new Map<string, typeof files>();
+    for (const f of files) {
+      const folderName = getTargetFolderName(f.name, f.mimeType, strategy, f.createdAt);
+      const list = folderNameToFiles.get(folderName) || [];
+      list.push(f);
+      folderNameToFiles.set(folderName, list);
+    }
+
+    // Ensure all target folders exist under parent targetFolderId
+    const folderNameToId = new Map<string, string>();
+    const createdFolders: string[] = [];
+
+    for (const folderName of folderNameToFiles.keys()) {
+      let folder = await prisma.folder.findFirst({
+        where: {
+          name: folderName,
+          parentId: targetFolderId,
+          userId,
+          isTrashed: false,
+        },
+      });
+
+      if (!folder) {
+        folder = await prisma.folder.create({
+          data: {
+            name: folderName,
+            parentId: targetFolderId,
+            userId,
+          },
+        });
+        createdFolders.push(folderName);
+      }
+      folderNameToId.set(folderName, folder.id);
+    }
+
+    // Safely move files into their respective folders with collision resolution
+    let movedCount = 0;
+    for (const [folderName, groupFiles] of folderNameToFiles.entries()) {
+      const destinationFolderId = folderNameToId.get(folderName)!;
+
+      for (const f of groupFiles) {
+        const safeName = await resolveUniqueFileName(f.name, destinationFolderId, userId);
+        await prisma.file.update({
+          where: { id: f.id },
+          data: {
+            folderId: destinationFolderId,
+            name: safeName,
+          },
+        });
+
+        // Update target folder size
+        updateFolderSize(destinationFolderId, f.size).catch(console.error);
+        movedCount++;
+      }
+    }
+
+    // If source folder was a subfolder, subtract sizes
+    if (targetFolderId) {
+      const totalMovedSize = files.reduce((acc, f) => acc + f.size, 0);
+      updateFolderSize(targetFolderId, -totalMovedSize).catch(console.error);
+    }
+
+    res.json({
+      success: true,
+      movedCount,
+      createdFolders,
+      message: `Successfully organized ${movedCount} file(s) into ${folderNameToFiles.size} categorised folder(s).`,
+    });
+  } catch (error) {
+    console.error('executeOrganize error:', error);
     res.status(500).json({ message: 'Internal server error' });
   }
 };

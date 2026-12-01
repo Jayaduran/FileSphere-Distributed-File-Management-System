@@ -11,6 +11,7 @@ import Help from './pages/Help';
 import ForgotPassword from './pages/ForgotPassword';
 import ResetPassword from './pages/ResetPassword';
 import PublicSharePage from './pages/PublicSharePage';
+import DropBoxPage from './pages/DropBoxPage';
 
 function RequireAuth({ children }) {
   const { user } = useAuth();
@@ -44,6 +45,8 @@ function AppRoutes() {
       {/* Public Share Routes — No Authentication Required */}
       <Route path="/share/:token" element={<PublicSharePage />} />
       <Route path="/share" element={<PublicSharePage />} />
+      <Route path="/drop/:token" element={<DropBoxPage />} />
+      <Route path="/drop" element={<DropBoxPage />} />
       <Route path="/public/:token" element={<LegacyLinkRedirect />} />
       <Route path="/api/public/files/link/:token" element={<LegacyLinkRedirect />} />
 
