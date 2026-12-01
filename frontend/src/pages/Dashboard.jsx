@@ -2687,7 +2687,9 @@ export default function Dashboard() {
 
   // Helper to check if a folder contains active uploads (simulated simply by checking if any upload belongs to it)
   const isFolderUploading = (folderId) => {
-    return uploadingFiles.some(u => u.folderId === folderId);
+    return uploadingFiles.some(
+      u => u.folderId === folderId && (u.status === 'uploading' || u.status === 'pending' || u.status === 'paused')
+    );
   };
 
   // ── Folder navigation ────
@@ -3486,12 +3488,14 @@ export default function Dashboard() {
                             </span>
                           )}
                         </div>
-                        {f.status === 'uploading' && (
+                        {(f.status === 'uploading' || f.status === 'paused') && (
                           <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginTop: '4px' }}>
                             <div style={{ width: '90px', height: '4px', background: '#E2E8F0', borderRadius: '2px', overflow: 'hidden' }}>
-                              <div style={{ width: `${Math.max(f.progress || 5, 5)}%`, height: '100%', background: '#4F46E5', transition: 'width 0.2s' }} />
+                              <div style={{ width: `${Math.max(f.progress || 5, 5)}%`, height: '100%', background: f.status === 'paused' ? '#D97706' : '#3F6B4F', transition: 'width 0.2s' }} />
                             </div>
-                            <span style={{ fontSize: '11px', color: '#4F46E5', fontWeight: 600 }}>{f.progress || 5}% Uploading...</span>
+                            <span style={{ fontSize: '11px', color: f.status === 'paused' ? '#B45309' : '#3F6B4F', fontWeight: 600 }}>
+                              {f.status === 'paused' ? `Paused · ${f.progress || 5}%` : `${f.progress || 5}% Uploading...`}
+                            </span>
                           </div>
                         )}
                         {(viewType !== 'folder' || storageFilter) && f.path && (
@@ -3784,15 +3788,17 @@ export default function Dashboard() {
                       ) : null;
                     })()}
                   </div>
-                  {f.status === 'uploading' && (
+                  {(f.status === 'uploading' || f.status === 'paused') && (
                     <div style={{ width: '80%', height: '4px', background: '#E2E8F0', borderRadius: '2px', overflow: 'hidden', margin: '6px auto 2px' }}>
-                      <div style={{ width: `${Math.max(f.progress || 5, 5)}%`, height: '100%', background: '#4F46E5', transition: 'width 0.2s' }} />
+                      <div style={{ width: `${Math.max(f.progress || 5, 5)}%`, height: '100%', background: f.status === 'paused' ? '#D97706' : '#3F6B4F', transition: 'width 0.2s' }} />
                     </div>
                   )}
                   <div style={{ fontSize: '0.75rem', color: '#666', marginTop: '4px', textAlign: 'center' }}>
                     {(viewType !== 'folder' || storageFilter) && f.path && <div style={{ fontSize: '11px', color: '#8B92A0', marginBottom: '2px' }}>{f.path}/{f.name}</div>}
                     {f.status === 'uploading' ? (
-                      <span style={{ color: '#4F46E5', fontWeight: 600 }}>{f.progress || 5}% Uploading</span>
+                      <span style={{ color: '#3F6B4F', fontWeight: 600 }}>{f.progress || 5}% Uploading</span>
+                    ) : f.status === 'paused' ? (
+                      <span style={{ color: '#B45309', fontWeight: 600 }}>Paused · {f.progress || 5}%</span>
                     ) : (
                       <>{formatBytes(f.size)} • {f.modifiedAt}</>
                     )}
@@ -3960,7 +3966,7 @@ export default function Dashboard() {
             uploadingFiles.reduce((acc, u) => {
               if (!acc[u.batchId]) acc[u.batchId] = { id: u.batchId, files: [], progressSum: 0 };
               acc[u.batchId].files.push(u);
-              acc[u.batchId].progressSum += u.progress;
+              acc[u.batchId].progressSum += u.status === 'completed' ? 100 : (u.progress || 0);
               return acc;
             }, {})
           ).map(batch => {

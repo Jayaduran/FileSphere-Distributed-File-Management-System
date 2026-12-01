@@ -1,8 +1,8 @@
 import api from '../services/api';
 
-const CHUNK_SIZE = 1024 * 1024 * 8; // 8MB per chunk
-const DIRECT_UPLOAD_LIMIT = 1024 * 1024 * 50; // 50MB direct high-speed upload
-const CHUNK_CONCURRENCY = 3; // Parallel chunk uploads for files > 50MB
+const CHUNK_SIZE = 1024 * 1024 * 4; // 4MB per chunk for responsive pause/resume
+const DIRECT_UPLOAD_LIMIT = 1024 * 1024 * 5; // 5MB direct upload; >5MB uses parallel resumable chunks
+const CHUNK_CONCURRENCY = 4; // Parallel chunk uploads for files > 5MB
 
 export class ChunkUploader {
   constructor(fileBlob, folderId, batchId, onProgress, onStatusChange) {

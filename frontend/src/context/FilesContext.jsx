@@ -153,11 +153,11 @@ export function FilesProvider({ children }) {
       const serverItems = [...mappedFolders, ...mappedFiles].filter(f => !permanentlyDeletedIds.current.has(f.id));
       viewCache.current.set(cacheKey, serverItems);
 
-      // ONLY apply to state if this fetch is STILL the latest active view request!
+      // Only preserve active/paused uploads that aren't already represented by ID in serverItems
       if (fetchId === activeFetchId.current) {
         setFiles(prev => {
-          const uploadingItems = prev.filter(f => f.isOptimistic || f.status === 'uploading');
-          const activeUploads = uploadingItems.filter(u => !serverItems.some(s => s.id === u.id || s.name === u.name));
+          const uploadingItems = prev.filter(f => f.isOptimistic || f.status === 'uploading' || f.status === 'paused');
+          const activeUploads = uploadingItems.filter(u => !serverItems.some(s => s.id === u.id));
           return [...activeUploads, ...serverItems];
         });
       }
@@ -227,28 +227,54 @@ export function FilesProvider({ children }) {
     setFiles(prev => prev.map(f => f.tempUploadId === job.uploadId ? { ...f, progress: job.progress } : f));
   }, []);
 
+  const batchDismissTimers = useRef(new Map());
+
   const onJobStatusChange = useCallback((job) => {
     setUploadingFiles(prev => {
-      const updated = prev.map(u => u.id === job.uploadId ? { ...u, status: job.status, dbId: job.dbId } : u);
-      
-      // Auto-dismiss the completed/cancelled/error batch panel after 4 seconds
+      const updated = prev.map(u =>
+        u.id === job.uploadId
+          ? { ...u, status: job.status, progress: job.progress, dbId: job.dbId }
+          : u
+      );
+
       const batchId = job.batchId;
+      const existingTimer = batchDismissTimers.current.get(batchId);
+      if (existingTimer) {
+        clearTimeout(existingTimer);
+        batchDismissTimers.current.delete(batchId);
+      }
+
+      // Auto-dismiss completed/cancelled batch panel after 1.8s (keep errors visible until dismissed)
       const batchFiles = updated.filter(u => u.batchId === batchId);
-      const allDone = batchFiles.length > 0 && batchFiles.every(f => f.status === 'completed' || f.status === 'cancelled' || f.status === 'error');
-      
-      if (allDone) {
-        setTimeout(() => {
+      const allFinishedNoError =
+        batchFiles.length > 0 &&
+        batchFiles.every(f => f.status === 'completed' || f.status === 'cancelled');
+
+      if (allFinishedNoError) {
+        const timer = setTimeout(() => {
+          batchDismissTimers.current.delete(batchId);
           setUploadingFiles(current => current.filter(u => u.batchId !== batchId));
           for (const [uid, j] of uploadJobs.current.entries()) {
-            if (j.batchId === batchId && (j.status === 'completed' || j.status === 'cancelled' || j.status === 'error')) {
+            if (j.batchId === batchId && (j.status === 'completed' || j.status === 'cancelled')) {
               uploadJobs.current.delete(uid);
             }
           }
-        }, 4000);
+        }, 1800);
+        batchDismissTimers.current.set(batchId, timer);
       }
-      
+
       return updated;
     });
+
+    if (job.status === 'paused' || job.status === 'uploading' || job.status === 'error') {
+      setFiles(prev =>
+        prev.map(f =>
+          f.tempUploadId === job.uploadId
+            ? { ...f, status: job.status, progress: job.progress }
+            : f
+        )
+      );
+    }
 
     if (job.status === 'completed') {
       // Instant UI Reflection: Immediately inject or swap file into view without waiting for network re-fetch
@@ -257,13 +283,18 @@ export function FilesProvider({ children }) {
         if (dbFile.size) {
           setStorage(prev => ({ ...prev, usedBytes: (prev.usedBytes || 0) + dbFile.size }));
         }
+        const resolvedJobFolderId = job.folderId === 'root' || !job.folderId ? null : job.folderId;
+        const rawDate = dbFile.updatedAt || dbFile.createdAt || Date.now();
         const newFileItem = {
           id: dbFile.id,
           name: dbFile.name,
           type: dbFile.mimeType || 'file',
           status: dbFile.isTrashed ? 'trash' : 'active',
           size: dbFile.size,
-          modifiedAt: formatDateTime(dbFile.updatedAt || dbFile.createdAt || Date.now()),
+          folderId: dbFile.folderId ?? resolvedJobFolderId,
+          modifiedAt: formatDateTime(rawDate),
+          rawDate,
+          timestamp: new Date(rawDate).getTime(),
           starred: dbFile.isStarred || false,
           shared: dbFile.isPublic || false,
           publicLinkToken: dbFile.publicLinkToken || null,
@@ -274,10 +305,13 @@ export function FilesProvider({ children }) {
           hasLocationData: dbFile.hasLocationData || false,
           isExifStripped: dbFile.isExifStripped || false,
           burnAfterRead: dbFile.burnAfterRead || false,
+          isTemporary: dbFile.isTemporary || false,
+          ttlExpiresAt: dbFile.ttlExpiresAt || null,
+          ttlAction: dbFile.ttlAction || 'trash',
+          ttlDuration: dbFile.ttlDuration || null,
         };
 
         const { type, folderId } = currentView.current;
-        const resolvedJobFolderId = job.folderId === 'root' || !job.folderId ? null : job.folderId;
         const resolvedCurrentFolderId = folderId === 'root' || !folderId ? null : folderId;
 
         setFiles(prev => {
@@ -312,41 +346,55 @@ export function FilesProvider({ children }) {
     }
   }, [triggerBackgroundSync]);
 
-  const activeBatches = useRef(new Set());
+  const activeWorkersPerBatch = useRef(new Map());
 
-  // Queue runner — processes batch with concurrent pool workers
-  const runQueue = useCallback(async (batchId) => {
-    if (activeBatches.current.has(batchId)) return;
-    activeBatches.current.add(batchId);
-
+  // Queue runner — tops up concurrent pool workers up to MAX_CONCURRENT_UPLOADS without race deadlocks
+  const runQueue = useCallback((batchId) => {
     const getJobs = () =>
       Array.from(uploadJobs.current.values()).filter(j => j.batchId === batchId);
 
+    const currentWorkers = activeWorkersPerBatch.current.get(batchId) || 0;
+    const pendingCount = getJobs().filter(j => j.status === 'pending').length;
+    const needed = Math.min(MAX_CONCURRENT_UPLOADS - currentWorkers, pendingCount);
+    if (needed <= 0) return;
+
     const runWorker = async () => {
-      while (true) {
-        const jobs = getJobs();
-        const nextJob = jobs.find(j => j.status === 'pending');
-        if (!nextJob) break; // No more pending jobs
-
-        // Claim immediately to prevent race conditions across parallel workers
-        nextJob.status = 'uploading';
-        await nextJob.run();
-
-        // If batch was paused or cancelled, stop this worker immediately without lingering intervals
-        if (nextJob.status === 'paused' || nextJob.status === 'cancelled') {
-          const hasMorePending = getJobs().some(j => j.status === 'pending');
-          if (!hasMorePending) break;
+      activeWorkersPerBatch.current.set(batchId, (activeWorkersPerBatch.current.get(batchId) || 0) + 1);
+      try {
+        while (true) {
+          const nextJob = getJobs().find(j => j.status === 'pending');
+          if (!nextJob) break;
+          nextJob.status = 'uploading';
+          await nextJob.run();
+        }
+      } finally {
+        const remaining = (activeWorkersPerBatch.current.get(batchId) || 1) - 1;
+        if (remaining <= 0) {
+          activeWorkersPerBatch.current.delete(batchId);
+        } else {
+          activeWorkersPerBatch.current.set(batchId, remaining);
         }
       }
     };
 
-    try {
-      const workers = Array.from({ length: MAX_CONCURRENT_UPLOADS }, () => runWorker());
-      await Promise.all(workers);
-    } finally {
-      activeBatches.current.delete(batchId);
+    for (let i = 0; i < needed; i++) {
+      runWorker();
     }
   }, []);
+
+  // Warn user before reloading/closing tab while uploads are active or paused
+  useEffect(() => {
+    const hasInProgress = uploadingFiles.some(
+      u => u.status === 'uploading' || u.status === 'pending' || u.status === 'paused'
+    );
+    if (!hasInProgress) return;
+    const handleBeforeUnload = (e) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [uploadingFiles]);
 
   const uploadFile = useCallback(async (fileBlob, folderId = null, batchId = null) => {
     const job = new ChunkUploader(fileBlob, folderId, batchId, onJobProgress, onJobStatusChange);
@@ -392,12 +440,12 @@ export function FilesProvider({ children }) {
       type === 'recent' ||
       type === 'storage'
     ) {
-      setFiles(prev => [optimisticFile, ...prev.filter(f => f.id !== tempId && f.name !== job.name)]);
+      setFiles(prev => [optimisticFile, ...prev.filter(f => f.id !== tempId && f.tempUploadId !== job.uploadId)]);
       
       const cacheKey = `${type}_${curFolderId}_`;
       if (viewCache.current.has(cacheKey)) {
         const cached = viewCache.current.get(cacheKey);
-        viewCache.current.set(cacheKey, [optimisticFile, ...cached.filter(f => f.id !== tempId && f.name !== job.name)]);
+        viewCache.current.set(cacheKey, [optimisticFile, ...cached.filter(f => f.id !== tempId && f.tempUploadId !== job.uploadId)]);
       }
     }
 
@@ -414,14 +462,21 @@ export function FilesProvider({ children }) {
     if (job) {
       job.pause();
       setUploadingFiles(prev => prev.map(u => u.id === id ? { ...u, status: 'paused' } : u));
+      setFiles(prev => prev.map(f => f.tempUploadId === id ? { ...f, status: 'paused' } : f));
     }
   }, []);
 
   const resumeUpload = useCallback((id) => {
     const job = uploadJobs.current.get(id);
     if (job) {
+      const existingTimer = batchDismissTimers.current.get(job.batchId);
+      if (existingTimer) {
+        clearTimeout(existingTimer);
+        batchDismissTimers.current.delete(job.batchId);
+      }
       job.resume();
       setUploadingFiles(prev => prev.map(u => u.id === id ? { ...u, status: 'pending' } : u));
+      setFiles(prev => prev.map(f => f.tempUploadId === id ? { ...f, status: 'uploading' } : f));
       runQueue(job.batchId);
     }
   }, [runQueue]);
@@ -446,12 +501,18 @@ export function FilesProvider({ children }) {
   }, [fetchStorageStats]);
 
   const pauseBatch = useCallback((batchId) => {
-    activeBatches.current.delete(batchId);
     const jobs = Array.from(uploadJobs.current.values()).filter(j => j.batchId === batchId);
     setUploadingFiles(prev => prev.map(u => {
       if (u.batchId !== batchId) return u;
       if (u.status === 'uploading' || u.status === 'pending') return { ...u, status: 'paused' };
       return u;
+    }));
+    setFiles(prev => prev.map(f => {
+      const match = jobs.find(j => f.tempUploadId === j.uploadId);
+      if (match && (f.status === 'uploading' || f.status === 'pending')) {
+        return { ...f, status: 'paused' };
+      }
+      return f;
     }));
     for (const job of jobs) {
       if (job.status === 'uploading' || job.status === 'pending') {
@@ -461,12 +522,23 @@ export function FilesProvider({ children }) {
   }, []);
 
   const resumeBatch = useCallback((batchId) => {
-    activeBatches.current.delete(batchId);
+    const existingTimer = batchDismissTimers.current.get(batchId);
+    if (existingTimer) {
+      clearTimeout(existingTimer);
+      batchDismissTimers.current.delete(batchId);
+    }
     const jobs = Array.from(uploadJobs.current.values()).filter(j => j.batchId === batchId);
     setUploadingFiles(prev => prev.map(u => {
       if (u.batchId !== batchId) return u;
       if (u.status === 'paused') return { ...u, status: 'pending' };
       return u;
+    }));
+    setFiles(prev => prev.map(f => {
+      const match = jobs.find(j => f.tempUploadId === j.uploadId);
+      if (match && f.status === 'paused') {
+        return { ...f, status: 'uploading' };
+      }
+      return f;
     }));
     for (const job of jobs) {
       if (job.status === 'paused') {
@@ -477,7 +549,6 @@ export function FilesProvider({ children }) {
   }, [runQueue]);
 
   const cancelBatch = useCallback(async (batchId) => {
-    activeBatches.current.delete(batchId);
     const jobs = Array.from(uploadJobs.current.values()).filter(j => j.batchId === batchId);
     const completedIds = [];
 
