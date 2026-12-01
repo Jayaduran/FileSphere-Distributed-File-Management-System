@@ -329,14 +329,15 @@ export const generatePublicLinkFolder = async (req: Request, res: Response): Pro
   try {
     const id = req.params.id as string;
     const userId = (req as any).user.id;
-    const { 
-      allowDownload, 
-      permission, 
-      burnAfterRead, 
-      maxDownloads, 
-      linkExpiresAt, 
-      burnFileOnExpiry, 
-      stripExifOnShare 
+    const {
+      allowDownload,
+      permission,
+      burnAfterRead,
+      maxDownloads,
+      linkExpiresAt,
+      burnFileOnExpiry,
+      stripExifOnShare,
+      regenerate,
     } = req.body || {};
 
     const folder = await prisma.folder.findUnique({ where: { id } });
@@ -345,22 +346,29 @@ export const generatePublicLinkFolder = async (req: Request, res: Response): Pro
       return;
     }
 
+    const shouldKeepToken = Boolean(folder.isPublic && folder.publicLinkToken && !regenerate);
     const oldToken = folder.publicLinkToken;
-    if (oldToken) {
+    if (!shouldKeepToken && oldToken) {
       deletePublicLinkOptions(oldToken);
     }
-    const publicLinkToken = Math.random().toString(36).substring(2, 10) + Math.random().toString(36).substring(2, 10);
+    const publicLinkToken = shouldKeepToken
+      ? oldToken!
+      : Math.random().toString(36).substring(2, 10) + Math.random().toString(36).substring(2, 10);
     const allFolderIds = [id, ...(await getAllSubfolderIds(id))];
     const expiresDate = linkExpiresAt ? new Date(linkExpiresAt) : null;
     const maxDl = maxDownloads !== undefined && maxDownloads !== null && maxDownloads !== '' ? Number(maxDownloads) : null;
+    const perm: 'VIEW' | 'EDIT' = permission === 'EDIT' ? 'EDIT' : 'VIEW';
+    const allowDl = allowDownload !== false;
 
     // Cascading: mark all subfolders and files in this folder public
     const [updated] = await Promise.all([
       prisma.folder.update({
         where: { id },
-        data: { 
-          publicLinkToken, 
+        data: {
+          publicLinkToken,
           isPublic: true,
+          publicPermission: perm,
+          allowDownload: allowDl,
           burnAfterRead: Boolean(burnAfterRead),
           maxDownloads: maxDl,
           downloadCount: 0,
@@ -382,9 +390,8 @@ export const generatePublicLinkFolder = async (req: Request, res: Response): Pro
       }),
     ]);
 
-    const perm: 'VIEW' | 'EDIT' = permission === 'EDIT' ? 'EDIT' : 'VIEW';
     const opts = {
-      allowDownload,
+      allowDownload: allowDl,
       permission: perm,
       burnAfterRead: Boolean(burnAfterRead),
       maxDownloads: maxDl,
@@ -719,7 +726,11 @@ export const publicFolderUpload = async (req: Request, res: Response): Promise<v
     }
 
     const isOwner = Boolean(authUser && authUser.id === folder.userId);
-    const options = getPublicLinkOptions(folder.publicLinkToken || folder.id);
+    const storedOpts = getPublicLinkOptions(folder.publicLinkToken || folder.id);
+    const options = {
+      ...storedOpts,
+      permission: (folder.publicPermission === 'EDIT' || storedOpts.permission === 'EDIT' ? 'EDIT' : 'VIEW') as 'VIEW' | 'EDIT',
+    };
 
     // If owner set folder to VIEW, edit links are inactive
     if (verified.enforcedPermission === 'EDIT' && options.permission === 'VIEW') {
@@ -922,7 +933,11 @@ export const publicFolderCreateFolder = async (req: Request, res: Response): Pro
     }
 
     const isOwner = Boolean(authUser && authUser.id === folder.userId);
-    const options = getPublicLinkOptions(folder.publicLinkToken || folder.id);
+    const storedOpts = getPublicLinkOptions(folder.publicLinkToken || folder.id);
+    const options = {
+      ...storedOpts,
+      permission: (folder.publicPermission === 'EDIT' || storedOpts.permission === 'EDIT' ? 'EDIT' : 'VIEW') as 'VIEW' | 'EDIT',
+    };
 
     // If owner set folder to VIEW, edit links are inactive
     if (verified.enforcedPermission === 'EDIT' && options.permission === 'VIEW') {

@@ -41,6 +41,8 @@ model Folder {
   isStarred Boolean  @default(false)
   isPublic  Boolean  @default(false)
   publicLinkToken String? @unique
+  publicPermission String @default("VIEW")
+  allowDownload Boolean @default(true)
   size      Int      @default(0)
   burnAfterRead Boolean  @default(false)
   maxDownloads Int?
@@ -77,6 +79,8 @@ model File {
   isStarred    Boolean  @default(false)
   isPublic     Boolean  @default(false)
   publicLinkToken String? @unique
+  publicPermission String @default("VIEW")
+  allowDownload Boolean @default(true)
   lastAccessed DateTime @default(now())
   contentHash  String?
   burnAfterRead Boolean  @default(false)

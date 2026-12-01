@@ -661,6 +661,8 @@ export const getItemShares = async (req: Request, res: Response): Promise<void> 
           userId: true,
           isPublic: true,
           publicLinkToken: true,
+          publicPermission: true,
+          allowDownload: true,
           user: { select: { id: true, name: true, email: true } },
           shares: {
             include: {
@@ -677,6 +679,8 @@ export const getItemShares = async (req: Request, res: Response): Promise<void> 
           userId: true,
           isPublic: true,
           publicLinkToken: true,
+          publicPermission: true,
+          allowDownload: true,
           user: { select: { id: true, name: true, email: true } },
         },
       }),
@@ -688,7 +692,8 @@ export const getItemShares = async (req: Request, res: Response): Promise<void> 
         return;
       }
       const fileOpts = getPublicLinkOptions(file.publicLinkToken || file.id);
-      const perm = fileOpts.permission || 'VIEW';
+      const perm = (file.publicPermission === 'EDIT' || fileOpts.permission === 'EDIT') ? 'EDIT' : 'VIEW';
+      const allowDl = file.allowDownload === false ? false : fileOpts.allowDownload !== false;
       const baseToken = file.publicLinkToken || file.id;
       const viewToken = createSignedShareToken(baseToken, 'VIEW');
       const editToken = createSignedShareToken(baseToken, 'EDIT');
@@ -702,7 +707,7 @@ export const getItemShares = async (req: Request, res: Response): Promise<void> 
         viewToken,
         editToken,
         permission: perm,
-        allowDownload: fileOpts.allowDownload !== false,
+        allowDownload: allowDl,
         shares: file.shares.map(s => ({
           id: s.id,
           userId: s.userId,
@@ -720,7 +725,8 @@ export const getItemShares = async (req: Request, res: Response): Promise<void> 
         return;
       }
       const folderOpts = getPublicLinkOptions(folder.publicLinkToken || folder.id);
-      const perm = folderOpts.permission || 'VIEW';
+      const perm = (folder.publicPermission === 'EDIT' || folderOpts.permission === 'EDIT') ? 'EDIT' : 'VIEW';
+      const allowDl = folder.allowDownload === false ? false : folderOpts.allowDownload !== false;
       const baseToken = folder.publicLinkToken || folder.id;
       const viewToken = createSignedShareToken(baseToken, 'VIEW');
       const editToken = createSignedShareToken(baseToken, 'EDIT');
@@ -734,7 +740,7 @@ export const getItemShares = async (req: Request, res: Response): Promise<void> 
         viewToken,
         editToken,
         permission: perm,
-        allowDownload: folderOpts.allowDownload !== false,
+        allowDownload: allowDl,
         shares: [],
       });
       return;

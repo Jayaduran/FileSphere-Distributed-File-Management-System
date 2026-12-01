@@ -9,6 +9,8 @@ export const fileMetadataSelect = {
   isStarred: true,
   isPublic: true,
   publicLinkToken: true,
+  publicPermission: true,
+  allowDownload: true,
   lastAccessed: true,
   contentHash: true,
   burnAfterRead: true,

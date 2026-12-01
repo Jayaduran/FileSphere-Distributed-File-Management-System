@@ -550,30 +550,39 @@ export const generatePublicLink = async (req: Request, res: Response): Promise<v
       return;
     }
 
-    // Always generate a fresh unique token on each link generation/update to immediately invalidate old links
+    const {
+      allowDownload,
+      permission,
+      burnAfterRead,
+      maxDownloads,
+      linkExpiresAt,
+      burnFileOnExpiry,
+      stripExifOnShare,
+      regenerate,
+    } = req.body || {};
+
+    // Preserve existing publicLinkToken when updating settings on an already-public link unless regenerate=true
+    const shouldKeepToken = Boolean(file.isPublic && file.publicLinkToken && !regenerate);
     const oldToken = file.publicLinkToken;
-    if (oldToken) {
+    if (!shouldKeepToken && oldToken) {
       deletePublicLinkOptions(oldToken);
     }
-    const token = Math.random().toString(36).substring(2, 10) + Math.random().toString(36).substring(2, 10);
-    const { 
-      allowDownload, 
-      permission, 
-      burnAfterRead, 
-      maxDownloads, 
-      linkExpiresAt, 
-      burnFileOnExpiry,
-      stripExifOnShare
-    } = req.body || {};
+    const token = shouldKeepToken
+      ? oldToken!
+      : Math.random().toString(36).substring(2, 10) + Math.random().toString(36).substring(2, 10);
 
     const expiresDate = linkExpiresAt ? new Date(linkExpiresAt) : null;
     const maxDl = maxDownloads !== undefined && maxDownloads !== null && maxDownloads !== '' ? Number(maxDownloads) : null;
+    const perm: 'VIEW' | 'EDIT' = permission === 'EDIT' ? 'EDIT' : 'VIEW';
+    const allowDl = allowDownload !== false;
 
     const updated = await prisma.file.update({
       where: { id },
-      data: { 
-        publicLinkToken: token, 
+      data: {
+        publicLinkToken: token,
         isPublic: true,
+        publicPermission: perm,
+        allowDownload: allowDl,
         burnAfterRead: Boolean(burnAfterRead),
         maxDownloads: maxDl,
         downloadCount: 0,
@@ -587,9 +596,8 @@ export const generatePublicLink = async (req: Request, res: Response): Promise<v
       select: fileMetadataSelect,
     });
 
-    const perm: 'VIEW' | 'EDIT' = permission === 'EDIT' ? 'EDIT' : 'VIEW';
     const opts = {
-      allowDownload,
+      allowDownload: allowDl,
       permission: perm,
       burnAfterRead: Boolean(burnAfterRead),
       maxDownloads: maxDl,
@@ -714,6 +722,8 @@ export const getPublicItemInfo = async (req: Request, res: Response): Promise<vo
           isTrashed: true,
           isPublic: true,
           publicLinkToken: true,
+          publicPermission: true,
+          allowDownload: true,
           userId: true,
           createdAt: true,
           updatedAt: true,
@@ -827,13 +837,22 @@ export const getPublicItemInfo = async (req: Request, res: Response): Promise<vo
         return;
       }
 
-      let options = getPublicLinkOptions(file.publicLinkToken || file.id);
+      const storedOpts = getPublicLinkOptions(file.publicLinkToken || file.id);
+      const effectiveConfigPermission: 'VIEW' | 'EDIT' =
+        file.publicPermission === 'EDIT' || storedOpts.permission === 'EDIT' ? 'EDIT' : 'VIEW';
+      let options = {
+        ...storedOpts,
+        permission: effectiveConfigPermission,
+        allowDownload: file.allowDownload === false ? false : storedOpts.allowDownload,
+      };
       if (options.allowDownload && file.folderId) {
         const parentFolder = await prisma.folder.findUnique({
           where: { id: file.folderId },
-          select: { publicLinkToken: true },
+          select: { publicLinkToken: true, allowDownload: true },
         });
-        if (parentFolder?.publicLinkToken) {
+        if (parentFolder?.allowDownload === false) {
+          options = { ...options, allowDownload: false };
+        } else if (parentFolder?.publicLinkToken) {
           const parentOpts = getPublicLinkOptions(parentFolder.publicLinkToken);
           if (parentOpts.allowDownload === false) {
             options = { ...options, allowDownload: false };
@@ -849,17 +868,15 @@ export const getPublicItemInfo = async (req: Request, res: Response): Promise<vo
         });
         return;
       }
-      // If owner has set this item to EDIT, view link is inactive for guests
-      if (!hasDirectEditAccess && verified.enforcedPermission === 'VIEW' && options.permission === 'EDIT') {
-        res.status(403).json({
-          message: 'This view link is inactive. The owner has updated this share to edit mode.',
-          inactiveLink: true,
-        });
-        return;
-      }
 
-      // Check if accessing with an outdated / replaced token
-      if (file.publicLinkToken && cleanToken !== file.publicLinkToken && !isOwner && !isCollaborator) {
+      // Check if accessing with an outdated / replaced token (allow normal ID links when item is public)
+      if (
+        file.publicLinkToken &&
+        cleanToken !== file.publicLinkToken &&
+        cleanToken !== file.id &&
+        !isOwner &&
+        !isCollaborator
+      ) {
         res.status(403).json({
           message: 'This share link is inactive. The owner has generated a new link.',
           inactiveLink: true,
@@ -979,7 +996,12 @@ export const getPublicItemInfo = async (req: Request, res: Response): Promise<vo
         return;
       }
 
-      const options = getPublicLinkOptions(folder.publicLinkToken || folder.id);
+      const storedFolderOpts = getPublicLinkOptions(folder.publicLinkToken || folder.id);
+      const options = {
+        ...storedFolderOpts,
+        permission: (folder.publicPermission === 'EDIT' || storedFolderOpts.permission === 'EDIT' ? 'EDIT' : 'VIEW') as 'VIEW' | 'EDIT',
+        allowDownload: folder.allowDownload === false ? false : storedFolderOpts.allowDownload,
+      };
       // If owner has set this folder to VIEW, edit link is inactive for guests (owner can always edit!)
       if (!isOwner && verified.enforcedPermission === 'EDIT' && options.permission === 'VIEW') {
         res.status(403).json({
@@ -988,17 +1010,9 @@ export const getPublicItemInfo = async (req: Request, res: Response): Promise<vo
         });
         return;
       }
-      // If owner has set this folder to EDIT, view link is inactive for guests
-      if (!isOwner && verified.enforcedPermission === 'VIEW' && options.permission === 'EDIT') {
-        res.status(403).json({
-          message: 'This view link is inactive. The owner has updated this share to edit mode.',
-          inactiveLink: true,
-        });
-        return;
-      }
 
-      // Check if accessing with an outdated / replaced token
-      if (folder.publicLinkToken && cleanToken !== folder.publicLinkToken && !isOwner) {
+      // Check if accessing with an outdated / replaced token (allow normal ID links when folder is public)
+      if (folder.publicLinkToken && cleanToken !== folder.publicLinkToken && cleanToken !== folder.id && !isOwner) {
         res.status(403).json({
           message: 'This share link is inactive. The owner has generated a new link.',
           inactiveLink: true,
@@ -1201,20 +1215,32 @@ export const publicTokenDownload = async (req: Request, res: Response): Promise<
         return;
       }
 
-      if (file.publicLinkToken && cleanToken !== file.publicLinkToken && !isOwner && !isCollaborator) {
+      if (
+        file.publicLinkToken &&
+        cleanToken !== file.publicLinkToken &&
+        cleanToken !== file.id &&
+        !isOwner &&
+        !isCollaborator
+      ) {
         res.status(403).json({ message: 'This download link is inactive. The owner has generated a new link.', inactiveLink: true });
         return;
       }
 
       const isInline = req.query.view === '1' || req.query.inline === 'true';
-      let options = getPublicLinkOptions(file.publicLinkToken || file.id);
+      const storedOpts = getPublicLinkOptions(file.publicLinkToken || file.id);
+      let options = {
+        ...storedOpts,
+        allowDownload: file.allowDownload === false ? false : storedOpts.allowDownload,
+      };
 
       if (options.allowDownload && file.folderId) {
         const parentFolder = await prisma.folder.findUnique({
           where: { id: file.folderId },
-          select: { publicLinkToken: true },
+          select: { publicLinkToken: true, allowDownload: true },
         });
-        if (parentFolder?.publicLinkToken) {
+        if (parentFolder?.allowDownload === false) {
+          options = { ...options, allowDownload: false };
+        } else if (parentFolder?.publicLinkToken) {
           const parentOpts = getPublicLinkOptions(parentFolder.publicLinkToken);
           if (parentOpts.allowDownload === false) {
             options = { ...options, allowDownload: false };
@@ -1351,12 +1377,16 @@ export const publicTokenDownload = async (req: Request, res: Response): Promise<
         return;
       }
 
-      if (folder.publicLinkToken && cleanToken !== folder.publicLinkToken && !isOwner) {
+      if (folder.publicLinkToken && cleanToken !== folder.publicLinkToken && cleanToken !== folder.id && !isOwner) {
         res.status(403).json({ message: 'This download link is inactive. The owner has generated a new link.', inactiveLink: true });
         return;
       }
 
-      const folderOptions = getPublicLinkOptions(folder.publicLinkToken || folder.id);
+      const storedFolderOpts = getPublicLinkOptions(folder.publicLinkToken || folder.id);
+      const folderOptions = {
+        ...storedFolderOpts,
+        allowDownload: folder.allowDownload === false ? false : storedFolderOpts.allowDownload,
+      };
       if (!isOwner && folderOptions.allowDownload === false) {
         res.status(403).json({ message: 'Folder downloads are disabled for this public link by the owner.' });
         return;
@@ -1515,7 +1545,9 @@ export const updatePublicFileContent = async (req: Request, res: Response): Prom
     const hasDirectEditAccess = isOwner || Boolean(authUser && file.shares.some(s => s.userId === authUser.id && s.permission === 'EDIT'));
 
     const requestedMode = ((req.query.mode as string) || (req.query.permission as string) || '').toLowerCase();
-    const options = getPublicLinkOptions(file.publicLinkToken || file.id);
+    const storedOpts = getPublicLinkOptions(file.publicLinkToken || file.id);
+    const effectivePerm = file.publicPermission === 'EDIT' || storedOpts.permission === 'EDIT' ? 'EDIT' : 'VIEW';
+    const options = { ...storedOpts, permission: effectivePerm };
 
     // If user is owner or direct collaborator with edit permission, they are always authorized to edit!
     if (!hasDirectEditAccess) {

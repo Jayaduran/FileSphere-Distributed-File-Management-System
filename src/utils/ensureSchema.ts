@@ -8,6 +8,8 @@ export async function ensureSchemaSynced(): Promise<void> {
   try {
     const statements: string[] = [
       // Folder columns
+      `ALTER TABLE "Folder" ADD COLUMN IF NOT EXISTS "publicPermission" TEXT NOT NULL DEFAULT 'VIEW'`,
+      `ALTER TABLE "Folder" ADD COLUMN IF NOT EXISTS "allowDownload" BOOLEAN NOT NULL DEFAULT true`,
       `ALTER TABLE "Folder" ADD COLUMN IF NOT EXISTS "burnAfterRead" BOOLEAN NOT NULL DEFAULT false`,
       `ALTER TABLE "Folder" ADD COLUMN IF NOT EXISTS "maxDownloads" INTEGER`,
       `ALTER TABLE "Folder" ADD COLUMN IF NOT EXISTS "downloadCount" INTEGER NOT NULL DEFAULT 0`,
@@ -23,6 +25,8 @@ export async function ensureSchemaSynced(): Promise<void> {
       `ALTER TABLE "Folder" ADD COLUMN IF NOT EXISTS "ttlDuration" TEXT`,
 
       // File columns
+      `ALTER TABLE "File" ADD COLUMN IF NOT EXISTS "publicPermission" TEXT NOT NULL DEFAULT 'VIEW'`,
+      `ALTER TABLE "File" ADD COLUMN IF NOT EXISTS "allowDownload" BOOLEAN NOT NULL DEFAULT true`,
       `ALTER TABLE "File" ADD COLUMN IF NOT EXISTS "contentHash" TEXT`,
       `ALTER TABLE "File" ADD COLUMN IF NOT EXISTS "burnAfterRead" BOOLEAN NOT NULL DEFAULT false`,
       `ALTER TABLE "File" ADD COLUMN IF NOT EXISTS "maxDownloads" INTEGER`,
